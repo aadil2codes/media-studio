@@ -32,6 +32,10 @@ PREVIEW_TTL_SECONDS = 3600
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 
+STREAM_JOBS: dict[str, dict[str, Any]] = {}
+STREAM_JOBS_LOCK = threading.Lock()
+STREAM_TTL_SECONDS = 1800
+
 PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 
 
@@ -586,8 +590,8 @@ def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
         )
 
 
-def start_download_job(payload: dict[str, Any]) -> str:
-    """Validate download parameters, register job, and start background worker."""
+def _validate_download_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize download/stream parameters."""
     url = (payload.get("url") or "").strip()
     if not detect_platform(url):
         raise ValueError("Please provide a valid YouTube or Instagram URL.")
@@ -621,11 +625,7 @@ def start_download_job(payload: dict[str, Any]) -> str:
         if end_time - start_time < 0.5:
             raise ValueError("Clip duration must be at least 0.5 seconds.")
 
-    if CLOUD_MODE:
-        cleanup_stale_files()
-
-    job_id = uuid.uuid4().hex
-    params = {
+    return {
         "url": url,
         "mode": mode,
         "quality": quality,
@@ -635,9 +635,20 @@ def start_download_job(payload: dict[str, Any]) -> str:
         "end_time": end_time,
         "cookies_browser": cookies_browser,
         "cookie_token": cookie_token,
+        "auto_clean": auto_clean,
         "title": str(payload.get("title") or "media"),
     }
 
+
+def start_download_job(payload: dict[str, Any]) -> str:
+    """Validate download parameters, register job, and start background worker."""
+    params = _validate_download_payload(payload)
+    auto_clean = params.pop("auto_clean")
+
+    if CLOUD_MODE:
+        cleanup_stale_files()
+
+    job_id = uuid.uuid4().hex
     with JOBS_LOCK:
         JOBS[job_id] = {
             "job_id": job_id,
@@ -655,6 +666,162 @@ def start_download_job(payload: dict[str, Any]) -> str:
     thread = threading.Thread(target=_run_download_worker, args=(job_id, params), daemon=True)
     thread.start()
     return job_id
+
+
+def _build_output_filename(params: dict[str, Any]) -> tuple[str, str]:
+    safe_title = sanitize_filename(params.get("title") or "media")
+    clip_tag = (
+        f"_clip_{format_timestamp_tag(params['start_time'])}-{format_timestamp_tag(params['end_time'])}"
+        if params["clip_enabled"]
+        else ""
+    )
+    if params["mode"] == "audio":
+        ext = params["audio_format"]
+        tag = "_voice"
+        mime = {"mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav"}.get(ext, "application/octet-stream")
+    else:
+        ext = "mp4"
+        tag = "_best" if params["quality"] == "best" else f"_{params['quality']}p"
+        mime = "video/mp4"
+    return f"{safe_title}{tag}{clip_tag}.{ext}", mime
+
+
+def prepare_direct_stream(payload: dict[str, Any]) -> dict[str, str]:
+    """Resolve media stream URLs and register a token for immediate browser download streaming."""
+    params = _validate_download_payload(payload)
+    url = params["url"]
+    cookies_browser = params["cookies_browser"]
+    cookie_token = params["cookie_token"]
+
+    yt_args = ["-j"]
+    if params["mode"] == "audio":
+        yt_args.extend(["-f", "bestaudio/best"])
+    else:
+        yt_args.extend(["-f", _build_format_selector(params["quality"]), "-S", "res,vcodec:h264,acodec:m4a"])
+    yt_args.append(url)
+
+    proc = _run_inspect_cmd(_base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + yt_args)
+    if proc.returncode != 0 and cookies_browser and _is_cookie_db_error(proc.stderr or proc.stdout or ""):
+        proc_nc = _run_inspect_cmd(_base_ytdlp_cmd("", cookie_token=cookie_token) + yt_args)
+        if proc_nc.returncode == 0:
+            proc = proc_nc
+            cookies_browser = ""
+
+    if proc.returncode != 0 and detect_platform(url) == "youtube":
+        lower_err = (proc.stderr or proc.stdout or "").lower()
+        if any(k in lower_err for k in ("player response", "unable to extract", "sign in", "403", "forbidden")):
+            fb_cmd = _base_ytdlp_cmd(
+                cookies_browser,
+                cookie_token=cookie_token,
+                extra_args=["--extractor-args", "youtube:player_client=android,tv,web"],
+            ) + yt_args
+            proc_fb = _run_inspect_cmd(fb_cmd)
+            if proc_fb.returncode == 0:
+                proc = proc_fb
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "Failed to prepare download stream.").strip()
+        if _is_cookie_db_error(err):
+            raise RuntimeError("Browser cookie database is locked. Switch Browser Cookies to 'None (Public links)'.")
+        raise RuntimeError(err.splitlines()[-1] if err else "Could not prepare stream.")
+
+    info = json.loads(proc.stdout.strip())
+    if info.get("_type") == "playlist" and info.get("entries"):
+        first = next((e for e in info["entries"] if e), None)
+        if first:
+            info = first
+
+    req_formats = info.get("requested_formats") or [info]
+    streams = [
+        {"url": r["url"], "headers": dict(r.get("http_headers") or {})}
+        for r in req_formats
+        if r.get("url")
+    ]
+    if not streams:
+        raise RuntimeError("No downloadable stream URL found for this media.")
+
+    if not params.get("title") or params["title"] == "media":
+        params["title"] = info.get("title") or "media"
+
+    filename, mime_type = _build_output_filename(params)
+    token = uuid.uuid4().hex
+    now = time.time()
+    with STREAM_JOBS_LOCK:
+        expired = [k for k, v in STREAM_JOBS.items() if now - v["created_at"] > STREAM_TTL_SECONDS]
+        for k in expired:
+            STREAM_JOBS.pop(k, None)
+        STREAM_JOBS[token] = {
+            "streams": streams,
+            "params": params,
+            "filename": filename,
+            "mime_type": mime_type,
+            "created_at": now,
+        }
+
+    return {
+        "stream_token": token,
+        "filename": filename,
+        "mime_type": mime_type,
+        "download_url": f"/api/direct-download/{token}",
+    }
+
+
+def get_stream_job(token: str) -> dict[str, Any] | None:
+    now = time.time()
+    with STREAM_JOBS_LOCK:
+        entry = STREAM_JOBS.get(token)
+        if not entry or now - entry["created_at"] > STREAM_TTL_SECONDS:
+            STREAM_JOBS.pop(token, None)
+            return None
+        return entry
+
+
+def build_ffmpeg_pipe_command(entry: dict[str, Any]) -> list[str]:
+    """Construct an ffmpeg command that live-streams output bytes directly to stdout."""
+    params = entry["params"]
+    streams = entry["streams"]
+    clip_enabled = params["clip_enabled"]
+    start_time = params["start_time"]
+    end_time = params["end_time"]
+
+    cmd = [FFMPEG_BIN, "-loglevel", "error"]
+    for stream in streams:
+        headers = stream.get("headers") or {}
+        header_lines = "".join(
+            f"{k}: {v}\r\n"
+            for k, v in headers.items()
+            if k.lower() in {"user-agent", "referer", "cookie", "origin"} and v
+        )
+        if header_lines:
+            cmd.extend(["-headers", header_lines])
+        if clip_enabled:
+            cmd.extend(["-ss", f"{start_time:.2f}"])
+        cmd.extend(["-i", stream["url"]])
+
+    if params["mode"] == "audio":
+        if clip_enabled:
+            cmd.extend(["-t", f"{(end_time - start_time):.2f}"])
+        fmt = params["audio_format"]
+        if fmt == "mp3":
+            cmd.extend(["-vn", "-c:a", "libmp3lame", "-q:a", "0", "-f", "mp3", "pipe:1"])
+        elif fmt == "m4a":
+            cmd.extend(["-vn", "-c:a", "aac", "-b:a", "192k", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"])
+        else:
+            cmd.extend(["-vn", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"])
+    else:
+        if len(streams) >= 2:
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        if clip_enabled:
+            cmd.extend([
+                "-t", f"{(end_time - start_time):.2f}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "192k",
+            ])
+        else:
+            cmd.extend(["-c", "copy"])
+        cmd.extend(["-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"])
+
+    return cmd
 
 
 def list_downloaded_files() -> list[dict[str, Any]]:

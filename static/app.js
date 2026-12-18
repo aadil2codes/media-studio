@@ -54,7 +54,6 @@
   const connectPhoneBtn = document.getElementById("connectPhoneBtn");
   const cloudBadge = document.getElementById("cloudBadge");
   const browserCookiesGroup = document.getElementById("browserCookiesGroup");
-  const autoCleanToggle = document.getElementById("autoCleanToggle");
   const costLabel = document.getElementById("costLabel");
 
   const cookiesTxtBtn = document.getElementById("cookiesTxtBtn");
@@ -462,7 +461,7 @@
   qualitySelect.addEventListener("change", updateSummary);
   audioFormatSelect.addEventListener("change", updateSummary);
 
-  // Download Job
+  // Direct Browser Download (streams immediately into Chrome/mobile download manager)
   downloadBtn.addEventListener("click", async () => {
     if (!state.media) return;
 
@@ -474,9 +473,9 @@
     progressBox.classList.remove("hidden");
     progressResult.classList.add("hidden");
     progressError.classList.add("hidden");
-    progressStage.textContent = "Starting job...";
-    progressPct.textContent = "0%";
-    progressBarFill.style.width = "0%";
+    progressStage.textContent = "Connecting stream to browser download manager...";
+    progressPct.textContent = "Starting";
+    progressBarFill.style.width = "35%";
     downloadBtn.disabled = true;
 
     try {
@@ -491,63 +490,39 @@
         end_time: state.clipEnd,
         cookies_browser: cookiesSelect.value,
         cookie_token: state.cookieToken,
-        auto_clean: autoCleanToggle.checked,
       };
 
-      const res = await fetch("/api/jobs", {
+      const res = await fetch("/api/prepare-stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || "Failed to start download.");
+        throw new Error(data.error || "Failed to prepare browser download.");
       }
 
-      const jobId = data.job_id;
-      state.pollTimer = setInterval(async () => {
-        try {
-          const jr = await fetch(`/api/jobs/${jobId}`);
-          const job = await jr.json();
-          progressStage.textContent = job.stage || job.status;
-          progressPct.textContent = `${Math.round(job.progress || 0)}%`;
-          progressBarFill.style.width = `${job.progress || 0}%`;
+      downloadBtn.disabled = false;
+      progressStage.textContent = "Downloading in your browser (check Chrome Downloads / Ctrl+J)!";
+      progressPct.textContent = "Live";
+      progressBarFill.style.width = "100%";
 
-          if (job.status === "completed") {
-            clearInterval(state.pollTimer);
-            state.pollTimer = null;
-            downloadBtn.disabled = false;
+      manualDownloadLink.href = data.download_url;
+      manualDownloadLink.setAttribute("download", data.filename || "download");
+      resultFileInfo.textContent = data.filename || "";
+      progressResult.classList.remove("hidden");
 
-            manualDownloadLink.href = job.download_url;
-            manualDownloadLink.setAttribute("download", job.filename || "download");
-            resultFileInfo.textContent = `${job.filename} (${formatBytes(job.file_size)})`;
-            progressResult.classList.remove("hidden");
-
-            // Trigger browser download automatically
-            const a = document.createElement("a");
-            a.href = job.download_url;
-            a.download = job.filename || "download";
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-
-            loadHistory();
-            if (autoCleanToggle.checked) {
-              setTimeout(loadHistory, 32000);
-            }
-          } else if (job.status === "error") {
-            clearInterval(state.pollTimer);
-            state.pollTimer = null;
-            downloadBtn.disabled = false;
-            progressError.textContent = job.error || "Download failed.";
-            progressError.classList.remove("hidden");
-          }
-        } catch {
-          // Keep polling on transient glitch
-        }
-      }, 650);
+      // Trigger native browser download immediately so Chrome shows 2 MB, 3 MB, etc.
+      const a = document.createElement("a");
+      a.href = data.download_url;
+      a.download = data.filename || "download";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     } catch (err) {
       downloadBtn.disabled = false;
+      progressBarFill.style.width = "0%";
+      progressPct.textContent = "Error";
       progressError.textContent = err.message;
       progressError.classList.remove("hidden");
     }
@@ -630,7 +605,6 @@
         connectPhoneBtn.classList.add("hidden");
         openFolderBtn.classList.add("hidden");
         browserCookiesGroup.classList.add("hidden");
-        autoCleanToggle.checked = true;
         costLabel.textContent = "100% Free (Cloud)";
       } else if (!data.is_local_client) {
         // Hide PC-only Explorer button when browsing from a mobile phone

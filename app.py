@@ -13,11 +13,14 @@ from flask import Flask, Response, jsonify, render_template, request, send_file,
 from media_engine import (
     CLOUD_MODE,
     DOWNLOADS_DIR,
+    build_ffmpeg_pipe_command,
     delete_cookies_file,
     get_job,
     get_preview_entry,
+    get_stream_job,
     inspect_media,
     list_downloaded_files,
+    prepare_direct_stream,
     resolve_cookies_file,
     resolve_downloaded_file,
     save_cookies_txt,
@@ -107,6 +110,60 @@ def api_stream(token: str):
     )
 
 
+@app.post("/api/prepare-stream")
+def api_prepare_stream():
+    data = request.get_json(silent=True) or {}
+    try:
+        info = prepare_direct_stream(data)
+        return jsonify(info)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Timed out preparing download stream."}), 504
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.get("/api/direct-download/<token>")
+def api_direct_download(token: str):
+    """Stream muxed/clipped/converted media live so Chrome shows real MB download progress."""
+    entry = get_stream_job(token)
+    if not entry:
+        return jsonify({"error": "Download link expired. Please click Download again."}), 404
+
+    cmd = build_ffmpeg_pipe_command(entry)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    def generate():
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    filename = entry["filename"]
+    headers = {
+        "Content-Type": entry["mime_type"],
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        "Cache-Control": "no-store",
+    }
+    return Response(stream_with_context(generate()), headers=headers)
+
+
 @app.post("/api/jobs")
 def api_start_job():
     data = request.get_json(silent=True) or {}
@@ -156,10 +213,7 @@ def api_history_download(filename: str):
     file_path = resolve_downloaded_file(filename)
     if not file_path:
         return jsonify({"error": "File not found."}), 404
-    resp = send_file(file_path, as_attachment=True, download_name=file_path.name)
-    if job.get("auto_clean"):
-        schedule_file_cleanup(file_path.name, delay_seconds=30)
-    return resp
+    return send_file(file_path, as_attachment=True, download_name=file_path.name)
 
 
 @app.delete("/api/history/<path:filename>")
