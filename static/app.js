@@ -11,6 +11,7 @@
   const mediaTitle = document.getElementById("mediaTitle");
   const mediaUploader = document.getElementById("mediaUploader");
   const previewVideo = document.getElementById("previewVideo");
+  const ytPlayerWrap = document.getElementById("ytPlayerWrap");
   const previewFallback = document.getElementById("previewFallback");
   const fallbackThumb = document.getElementById("fallbackThumb");
 
@@ -82,7 +83,68 @@
     pollTimer: null,
     cookieToken: localStorage.getItem("media_studio_cookie_token") || "",
     cloudMode: false,
+    playerKind: "none",
+    ytPlayer: null,
+    ytApiPromise: null,
   };
+
+  function loadYouTubeApi() {
+    if (window.YT && window.YT.Player) {
+      return Promise.resolve();
+    }
+    if (state.ytApiPromise) return state.ytApiPromise;
+    state.ytApiPromise = new Promise((resolve) => {
+      const prevReady = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        if (prevReady) prevReady();
+        resolve();
+      };
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.onerror = () => resolve();
+      document.head.appendChild(tag);
+    });
+    return state.ytApiPromise;
+  }
+
+  async function mountYouTubePreview(videoId) {
+    await loadYouTubeApi();
+    if (!window.YT || !window.YT.Player) {
+      return false;
+    }
+    if (state.ytPlayer && typeof state.ytPlayer.loadVideoById === "function") {
+      state.ytPlayer.cueVideoById(videoId);
+      return true;
+    }
+    return new Promise((resolve) => {
+      state.ytPlayer = new window.YT.Player("ytPlayer", {
+        videoId,
+        playerVars: { rel: 0, modestbranding: 1, playsinline: 1 },
+        events: {
+          onReady: () => resolve(true),
+          onError: () => resolve(false),
+        },
+      });
+    });
+  }
+
+  function getActivePlayhead() {
+    if (state.playerKind === "video") {
+      return previewVideo.currentTime || 0;
+    }
+    if (state.playerKind === "youtube" && state.ytPlayer && typeof state.ytPlayer.getCurrentTime === "function") {
+      return state.ytPlayer.getCurrentTime() || 0;
+    }
+    return null;
+  }
+
+  function seekActivePlayer(seconds) {
+    if (state.playerKind === "video") {
+      previewVideo.currentTime = seconds;
+    } else if (state.playerKind === "youtube" && state.ytPlayer && typeof state.ytPlayer.seekTo === "function") {
+      state.ytPlayer.seekTo(seconds, true);
+    }
+  }
 
   function showToast(msg) {
     if (!msg) {
@@ -230,13 +292,35 @@
         qualitySelect.value = "1080";
       }
 
-      // Preview video
+      // Preview video (HTML5 stream, or YouTube embed fallback, or thumbnail)
+      if (state.clipPreviewTimer) {
+        clearInterval(state.clipPreviewTimer);
+        state.clipPreviewTimer = null;
+      }
       if (data.preview_url) {
+        state.playerKind = "video";
+        ytPlayerWrap.classList.add("hidden");
         previewFallback.classList.add("hidden");
         previewVideo.classList.remove("hidden");
         previewVideo.poster = data.thumbnail || "";
         previewVideo.src = data.preview_url;
+      } else if (data.platform === "youtube" && data.id) {
+        previewVideo.removeAttribute("src");
+        previewVideo.classList.add("hidden");
+        previewFallback.classList.add("hidden");
+        ytPlayerWrap.classList.remove("hidden");
+        const ok = await mountYouTubePreview(data.id);
+        if (ok) {
+          state.playerKind = "youtube";
+        } else {
+          state.playerKind = "none";
+          ytPlayerWrap.classList.add("hidden");
+          fallbackThumb.src = data.thumbnail || "";
+          previewFallback.classList.remove("hidden");
+        }
       } else {
+        state.playerKind = "none";
+        ytPlayerWrap.classList.add("hidden");
         previewVideo.removeAttribute("src");
         previewVideo.classList.add("hidden");
         fallbackThumb.src = data.thumbnail || "";
@@ -283,9 +367,7 @@
       val = Math.max(0, state.clipEnd - 0.5);
     }
     state.clipStart = val;
-    if (previewVideo.src && !previewVideo.classList.contains("hidden")) {
-      previewVideo.currentTime = val;
-    }
+    seekActivePlayer(val);
     syncClipUI();
   });
 
@@ -315,33 +397,49 @@
   });
 
   setStartBtn.addEventListener("click", () => {
-    if (!previewVideo.src) return;
-    const t = previewVideo.currentTime || 0;
+    const t = getActivePlayhead();
+    if (t === null) return;
     state.clipStart = Math.min(t, Math.max(0, state.clipEnd - 0.5));
     syncClipUI();
   });
 
   setEndBtn.addEventListener("click", () => {
-    if (!previewVideo.src) return;
-    const t = previewVideo.currentTime || 0;
+    const t = getActivePlayhead();
+    if (t === null) return;
     state.clipEnd = Math.max(t, Math.min(state.duration, state.clipStart + 0.5));
     syncClipUI();
   });
 
   previewClipBtn.addEventListener("click", () => {
-    if (!previewVideo.src || previewVideo.classList.contains("hidden")) return;
+    if (state.playerKind === "none") return;
     if (state.clipPreviewTimer) {
       clearInterval(state.clipPreviewTimer);
+      state.clipPreviewTimer = null;
     }
-    previewVideo.currentTime = state.clipStart;
-    previewVideo.play().catch(() => {});
-    state.clipPreviewTimer = setInterval(() => {
-      if (previewVideo.currentTime >= state.clipEnd || previewVideo.paused) {
-        previewVideo.pause();
-        clearInterval(state.clipPreviewTimer);
-        state.clipPreviewTimer = null;
-      }
-    }, 100);
+    seekActivePlayer(state.clipStart);
+    if (state.playerKind === "video") {
+      previewVideo.play().catch(() => {});
+      state.clipPreviewTimer = setInterval(() => {
+        if (previewVideo.currentTime >= state.clipEnd || previewVideo.paused) {
+          previewVideo.pause();
+          clearInterval(state.clipPreviewTimer);
+          state.clipPreviewTimer = null;
+        }
+      }, 100);
+    } else if (state.playerKind === "youtube" && state.ytPlayer) {
+      let hasStarted = false;
+      state.ytPlayer.playVideo();
+      state.clipPreviewTimer = setInterval(() => {
+        const cur = state.ytPlayer.getCurrentTime ? state.ytPlayer.getCurrentTime() : 0;
+        const pState = state.ytPlayer.getPlayerState ? state.ytPlayer.getPlayerState() : 1;
+        if (pState === 1) hasStarted = true;
+        if (cur >= state.clipEnd || (hasStarted && (pState === 2 || pState === 0))) {
+          state.ytPlayer.pauseVideo();
+          clearInterval(state.clipPreviewTimer);
+          state.clipPreviewTimer = null;
+        }
+      }, 150);
+    }
   });
 
   // Mode tabs

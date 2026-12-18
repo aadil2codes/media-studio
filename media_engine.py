@@ -286,6 +286,16 @@ def _run_inspect_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _is_cookie_db_error(err_text: str) -> bool:
+    lower = (err_text or "").lower()
+    return (
+        ("could not copy" in lower and "cookie" in lower)
+        or "dpapi" in lower
+        or "app-bound" in lower
+        or "failed to decrypt" in lower
+    )
+
+
 def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -> dict[str, Any]:
     """Fetch video metadata and a temporary stream token without downloading the whole file."""
     platform = detect_platform(url)
@@ -299,7 +309,14 @@ def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -
     cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + ["--dump-single-json", clean_url]
     proc = _run_inspect_cmd(cmd)
 
-    # On cloud datacenter IPs, fallback to android/tv/web player clients if default client fails
+    # If Windows browser locks its cookie DB (e.g. Chrome is open), retry cleanly without browser cookies
+    if proc.returncode != 0 and cookies_browser and _is_cookie_db_error(proc.stderr or proc.stdout or ""):
+        proc_no_cookie = _run_inspect_cmd(_base_ytdlp_cmd("", cookie_token=cookie_token) + ["--dump-single-json", clean_url])
+        if proc_no_cookie.returncode == 0:
+            proc = proc_no_cookie
+            cookies_browser = ""
+
+    # Fallback to android/tv/web player clients if default YouTube client fails
     if proc.returncode != 0 and platform == "youtube":
         first_err = (proc.stderr or proc.stdout or "").lower()
         if "player response" in first_err or "unable to extract" in first_err or "sign in" in first_err:
@@ -314,6 +331,11 @@ def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "Failed to inspect URL.").strip()
+        if _is_cookie_db_error(err):
+            raise RuntimeError(
+                "Your browser locks its cookie database while open on Windows. "
+                "Switch 'Browser Cookies' to 'None (Public links)' for public videos, or use cookies.txt / Firefox for private links."
+            )
         if (
             "cookies" in err.lower()
             or "login" in err.lower()
@@ -322,9 +344,9 @@ def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -
             or "player response" in err.lower()
         ):
             hint = (
-                "Tip: On cloud servers, YouTube/Instagram often block shared server IPs. Click 'cookies.txt (Optional)' above and paste/upload your browser cookies.txt, or use your local PC version."
+                "Tip: Click 'cookies.txt (Optional)' above and paste/upload your browser cookies.txt."
                 if CLOUD_MODE
-                else "Tip: Choose your browser in 'Browser Cookies' or upload cookies.txt and try again."
+                else "Tip: For private/login-gated content, upload cookies.txt or use Firefox in 'Browser Cookies'."
             )
             raise RuntimeError(f"{err}\n\n{hint}")
         raise RuntimeError(err.splitlines()[-1] if err else "Could not fetch media metadata.")
@@ -504,6 +526,14 @@ def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
         cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + tail_args
         rc, err_tail = _exec_ytdlp_download(job_id, cmd, audio_format, clip_enabled)
 
+        # Recover automatically if Windows browser (Chrome/Edge) locked its cookie DB
+        if rc != 0 and cookies_browser and _is_cookie_db_error(err_tail):
+            _update_job(job_id, stage="Browser cookie DB locked; retrying without browser cookies...", progress=12.0)
+            no_cookie_cmd = _base_ytdlp_cmd("", cookie_token=cookie_token) + tail_args
+            rc, err_tail = _exec_ytdlp_download(job_id, no_cookie_cmd, audio_format, clip_enabled)
+            if rc == 0:
+                cookies_browser = ""
+
         if rc != 0 and detect_platform(url) == "youtube":
             lower_err = err_tail.lower()
             if "player response" in lower_err or "unable to extract" in lower_err or "sign in" in lower_err:
@@ -516,6 +546,11 @@ def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
                 rc, err_tail = _exec_ytdlp_download(job_id, fb_cmd, audio_format, clip_enabled)
 
         if rc != 0:
+            if _is_cookie_db_error(err_tail):
+                raise RuntimeError(
+                    "Your browser locked its cookie database while open on Windows. "
+                    "Set 'Browser Cookies' to 'None (Public links)' for public videos, or upload cookies.txt for private videos."
+                )
             raise RuntimeError(err_tail or f"yt-dlp exited with code {rc}")
 
         final_file = Path(f"{stem_path}.{target_ext}")
