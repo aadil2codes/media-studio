@@ -53,6 +53,7 @@ def resolve_binary(name: str) -> str:
 
 YTDLP_BIN = resolve_binary("yt-dlp")
 FFMPEG_BIN = resolve_binary("ffmpeg")
+NODE_BIN = shutil.which("node") or shutil.which("nodejs")
 
 
 def detect_platform(url: str) -> str | None:
@@ -257,16 +258,32 @@ def schedule_file_cleanup(filename: str, delay_seconds: int = 30) -> None:
     threading.Thread(target=_delete, daemon=True).start()
 
 
-def _base_ytdlp_cmd(cookies_browser: str, cookie_token: str = "") -> list[str]:
+def _base_ytdlp_cmd(cookies_browser: str, cookie_token: str = "", extra_args: list[str] | None = None) -> list[str]:
     cmd = [YTDLP_BIN, "--no-playlist", "--no-warnings"]
     if FFMPEG_BIN and os.path.sep in FFMPEG_BIN:
         cmd.extend(["--ffmpeg-location", str(Path(FFMPEG_BIN).parent)])
+    if NODE_BIN:
+        cmd.extend(["--js-runtimes", f"node:{NODE_BIN}"])
     cookie_path = resolve_cookies_file(cookie_token)
     if cookie_path:
         cmd.extend(["--cookies", str(cookie_path)])
     elif not CLOUD_MODE and cookies_browser and cookies_browser in ALLOWED_COOKIES_BROWSERS:
         cmd.extend(["--cookies-from-browser", cookies_browser])
+    if extra_args:
+        cmd.extend(extra_args)
     return cmd
+
+
+def _run_inspect_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -> dict[str, Any]:
@@ -278,22 +295,34 @@ def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -
     if CLOUD_MODE:
         cleanup_stale_files()
 
-    cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + ["--dump-single-json", url.strip()]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    clean_url = url.strip()
+    cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + ["--dump-single-json", clean_url]
+    proc = _run_inspect_cmd(cmd)
+
+    # On cloud datacenter IPs, fallback to android/tv/web player clients if default client fails
+    if proc.returncode != 0 and platform == "youtube":
+        first_err = (proc.stderr or proc.stdout or "").lower()
+        if "player response" in first_err or "unable to extract" in first_err or "sign in" in first_err:
+            fallback_cmd = _base_ytdlp_cmd(
+                cookies_browser,
+                cookie_token=cookie_token,
+                extra_args=["--extractor-args", "youtube:player_client=android,tv,web"],
+            ) + ["--dump-single-json", clean_url]
+            proc_fb = _run_inspect_cmd(fallback_cmd)
+            if proc_fb.returncode == 0:
+                proc = proc_fb
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "Failed to inspect URL.").strip()
-        if "cookies" in err.lower() or "login" in err.lower() or "sign in" in err.lower() or "bot" in err.lower():
+        if (
+            "cookies" in err.lower()
+            or "login" in err.lower()
+            or "sign in" in err.lower()
+            or "bot" in err.lower()
+            or "player response" in err.lower()
+        ):
             hint = (
-                "Tip: Upload/paste a cookies.txt file under 'Cookies (optional)' to pass YouTube/Instagram checks."
+                "Tip: On cloud servers, YouTube/Instagram often block shared server IPs. Click 'cookies.txt (Optional)' above and paste/upload your browser cookies.txt, or use your local PC version."
                 if CLOUD_MODE
                 else "Tip: Choose your browser in 'Browser Cookies' or upload cookies.txt and try again."
             )
@@ -370,6 +399,48 @@ def _unique_output_stem(base_stem: str, ext: str) -> Path:
     return DOWNLOADS_DIR / f"{base_stem}_{counter}"
 
 
+def _exec_ytdlp_download(
+    job_id: str,
+    cmd: list[str],
+    audio_format: str,
+    clip_enabled: bool,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    last_lines: list[str] = []
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        last_lines.append(line)
+        if len(last_lines) > 25:
+            last_lines.pop(0)
+
+        match = PROGRESS_RE.search(line)
+        if match:
+            pct = float(match.group(1))
+            mapped = 12.0 + (pct * 0.78)
+            _update_job(job_id, progress=round(mapped, 1), stage=f"Downloading... {pct:.1f}%")
+        elif "[Merger]" in line or "[VideoRemuxer]" in line:
+            _update_job(job_id, status="processing", progress=92.0, stage="Merging Full HD video & audio...")
+        elif "[ExtractAudio]" in line:
+            _update_job(job_id, status="processing", progress=92.0, stage=f"Converting to {audio_format.upper()} voice...")
+        elif "ffmpeg" in line.lower() and clip_enabled:
+            _update_job(job_id, status="processing", progress=90.0, stage="Trimming exact clip...")
+
+    rc = proc.wait()
+    return rc, "\n".join(last_lines[-6:])
+
+
 def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
     url = params["url"]
     mode = params["mode"]
@@ -401,29 +472,28 @@ def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
         stem_path = _unique_output_stem(f"{safe_title}{quality_tag}{clip_tag}", target_ext)
         output_template = f"{stem_path}.%(ext)s"
 
-        cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + ["--newline"]
-
+        tail_args = ["--newline"]
         if mode == "audio":
-            cmd.extend([
+            tail_args.extend([
                 "-f", "bestaudio/best",
                 "-x",
                 "--audio-format", audio_format,
                 "--audio-quality", "0",
             ])
         else:
-            cmd.extend([
+            tail_args.extend([
                 "-f", _build_format_selector(quality),
                 "-S", "res,vcodec:h264,acodec:m4a",
                 "--merge-output-format", "mp4",
             ])
 
         if clip_enabled:
-            cmd.extend([
+            tail_args.extend([
                 "--download-sections", f"*{start_time:.2f}-{end_time:.2f}",
                 "--force-keyframes-at-cuts",
             ])
 
-        cmd.extend(["-o", output_template, url])
+        tail_args.extend(["-o", output_template, url])
 
         _update_job(
             job_id,
@@ -431,42 +501,22 @@ def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
             progress=12.0,
         )
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + tail_args
+        rc, err_tail = _exec_ytdlp_download(job_id, cmd, audio_format, clip_enabled)
 
-        last_lines: list[str] = []
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if not line:
-                continue
-            last_lines.append(line)
-            if len(last_lines) > 25:
-                last_lines.pop(0)
+        if rc != 0 and detect_platform(url) == "youtube":
+            lower_err = err_tail.lower()
+            if "player response" in lower_err or "unable to extract" in lower_err or "sign in" in lower_err:
+                _update_job(job_id, stage="Retrying with mobile YouTube client...", progress=12.0)
+                fb_cmd = _base_ytdlp_cmd(
+                    cookies_browser,
+                    cookie_token=cookie_token,
+                    extra_args=["--extractor-args", "youtube:player_client=android,tv,web"],
+                ) + tail_args
+                rc, err_tail = _exec_ytdlp_download(job_id, fb_cmd, audio_format, clip_enabled)
 
-            match = PROGRESS_RE.search(line)
-            if match:
-                pct = float(match.group(1))
-                mapped = 12.0 + (pct * 0.78)
-                _update_job(job_id, progress=round(mapped, 1), stage=f"Downloading... {pct:.1f}%")
-            elif "[Merger]" in line or "[VideoRemuxer]" in line:
-                _update_job(job_id, status="processing", progress=92.0, stage="Merging Full HD video & audio...")
-            elif "[ExtractAudio]" in line:
-                _update_job(job_id, status="processing", progress=92.0, stage=f"Converting to {audio_format.upper()} voice...")
-            elif "ffmpeg" in line.lower() and clip_enabled:
-                _update_job(job_id, status="processing", progress=90.0, stage="Trimming exact clip...")
-
-        rc = proc.wait()
         if rc != 0:
-            err_msg = "\n".join(last_lines[-6:]) or f"yt-dlp exited with code {rc}"
-            raise RuntimeError(err_msg)
+            raise RuntimeError(err_tail or f"yt-dlp exited with code {rc}")
 
         final_file = Path(f"{stem_path}.{target_ext}")
         if not final_file.exists():
