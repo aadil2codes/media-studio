@@ -536,7 +536,13 @@ def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
 
         if rc != 0 and detect_platform(url) == "youtube":
             lower_err = err_tail.lower()
-            if "player response" in lower_err or "unable to extract" in lower_err or "sign in" in lower_err:
+            if (
+                "player response" in lower_err
+                or "unable to extract" in lower_err
+                or "sign in" in lower_err
+                or "403" in lower_err
+                or "forbidden" in lower_err
+            ):
                 _update_job(job_id, stage="Retrying with mobile YouTube client...", progress=12.0)
                 fb_cmd = _base_ytdlp_cmd(
                     cookies_browser,
