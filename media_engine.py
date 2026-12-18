@@ -394,7 +394,7 @@ def schedule_file_cleanup(filename: str, delay_seconds: int = 30) -> None:
 
 
 def _base_ytdlp_cmd(cookies_browser: str, cookie_token: str = "", extra_args: list[str] | None = None) -> list[str]:
-    cmd = [YTDLP_BIN, "--no-playlist", "--no-warnings"]
+    cmd = [YTDLP_BIN, "--no-playlist", "--no-warnings", "-4", "--socket-timeout", "15"]
     if FFMPEG_BIN and os.path.sep in FFMPEG_BIN:
         cmd.extend(["--ffmpeg-location", str(Path(FFMPEG_BIN).parent)])
     if NODE_BIN:
@@ -416,7 +416,7 @@ def _run_inspect_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=60,
+        timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 

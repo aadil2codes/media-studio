@@ -155,8 +155,20 @@
     }
   }
 
-  async function fetchJson(url, options) {
-    const res = await fetch(url, options);
+  async function fetchJson(url, options = {}, timeoutMs = 45000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err.name === "AbortError") {
+        throw new Error("Request timed out — please try again (on mobile, prefer your Permanent Tailscale Link for fastest speed).");
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
     const raw = await res.text();
     let data = null;
     try {
