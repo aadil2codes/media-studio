@@ -248,12 +248,32 @@
         <h3>Use on Your Mobile Phone</h3>
         <button id="closePhoneModalBtn" class="btn btn-ghost btn-xs" type="button">Close</button>
       </div>
+
+      <!-- Permanent Tailscale Section -->
+      <div id="tailscaleSection" class="tailscale-box hidden">
+        <div class="tailscale-head">
+          <span class="pill pill-ok">Permanent Tailscale Link</span>
+          <span class="modal-tip">Never changes across restarts</span>
+        </div>
+        <div class="mobile-url-row">
+          <input id="tailscaleUrlInput" type="text" readonly value="">
+          <button id="copyTailscaleUrlBtn" class="btn btn-primary btn-sm" type="button">Copy</button>
+        </div>
+        <p class="modal-tip">Install the free <strong>Tailscale</strong> app on your phone, sign in with the same account, and open this link from anywhere!</p>
+      </div>
+
+      <div id="tailscaleLoginHint" class="tailscale-box hidden">
+        <p class="modal-tip">
+          <strong>Tailscale installed:</strong> Open Tailscale from your Windows system tray (bottom-right) and sign in once, then also install Tailscale on your phone with the same account to get a permanent link that never changes.
+        </p>
+      </div>
+
       <p class="modal-desc">
-        Generate a <strong>free Anywhere Link</strong> to open this app on your phone using <strong>mobile data (4G/5G)</strong> — no same Wi-Fi required!
+        Or generate a quick <strong>free Anywhere Link</strong> (no app needed on phone) to open on <strong>mobile data (4G/5G)</strong>:
       </p>
 
       <div class="tunnel-actions">
-        <button id="startTunnelBtn" class="btn btn-primary btn-sm" type="button">
+        <button id="startTunnelBtn" class="btn btn-secondary btn-sm" type="button">
           Get Mobile Data Link (Free)
         </button>
         <button id="stopTunnelBtn" class="btn btn-danger btn-sm hidden" type="button">

@@ -66,6 +66,14 @@ def resolve_binary(name: str) -> str:
         if Path(candidate).is_file():
             return candidate
 
+    if name == "tailscale":
+        for candidate in (
+            r"C:\Program Files\Tailscale\tailscale.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+
     return name
 
 
@@ -1109,3 +1117,62 @@ def start_tunnel(port: int = 5050, wait_seconds: float = 12.0) -> dict[str, Any]
 
 
 atexit.register(stop_tunnel)
+
+
+def get_tailscale_info(port: int = 5050) -> dict[str, Any]:
+    """Detect Tailscale installation, login state, and permanent 100.x.x.x / MagicDNS URL."""
+    ts_bin = resolve_binary("tailscale")
+    if not _has_binary(ts_bin):
+        return {
+            "installed": False,
+            "connected": False,
+            "state": "NotInstalled",
+            "ip": None,
+            "url": None,
+            "dns_url": None,
+        }
+
+    try:
+        proc = subprocess.run(
+            [ts_bin, "status", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {
+                "installed": True,
+                "connected": False,
+                "state": "Stopped",
+                "ip": None,
+                "url": None,
+                "dns_url": None,
+            }
+
+        data = json.loads(proc.stdout)
+        backend_state = data.get("BackendState") or "Unknown"
+        self_node = data.get("Self") or {}
+        ips = self_node.get("TailscaleIPs") or []
+        ipv4 = next((ip for ip in ips if "." in ip), None)
+        dns_name = (self_node.get("DNSName") or "").rstrip(".")
+        connected = backend_state == "Running" and bool(ipv4)
+        return {
+            "installed": True,
+            "connected": connected,
+            "state": backend_state,
+            "ip": ipv4,
+            "url": f"http://{ipv4}:{port}" if ipv4 else None,
+            "dns_url": f"http://{dns_name}:{port}" if dns_name else None,
+        }
+    except Exception:
+        return {
+            "installed": True,
+            "connected": False,
+            "state": "Unknown",
+            "ip": None,
+            "url": None,
+            "dns_url": None,
+        }

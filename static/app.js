@@ -77,6 +77,10 @@
   const mobileUrlInput = document.getElementById("mobileUrlInput");
   const copyMobileUrlBtn = document.getElementById("copyMobileUrlBtn");
   const lanUrlText = document.getElementById("lanUrlText");
+  const tailscaleSection = document.getElementById("tailscaleSection");
+  const tailscaleLoginHint = document.getElementById("tailscaleLoginHint");
+  const tailscaleUrlInput = document.getElementById("tailscaleUrlInput");
+  const copyTailscaleUrlBtn = document.getElementById("copyTailscaleUrlBtn");
 
   const state = {
     media: null,
@@ -694,6 +698,28 @@
       if (data.mobile_url && lanUrlText) {
         lanUrlText.textContent = data.mobile_url;
       }
+      if (data.tailscale && !state.cloudMode) {
+        if (data.tailscale.connected && data.tailscale.url) {
+          tailscaleSection.classList.remove("hidden");
+          tailscaleLoginHint.classList.add("hidden");
+          tailscaleUrlInput.value = data.tailscale.url;
+          if (!data.tunnel || data.tunnel.status !== "running") {
+            qrSection.classList.remove("hidden");
+            mobileUrlInput.value = data.tailscale.url;
+            qrImage.onload = () => {
+              qrFallback.classList.add("hidden");
+              qrImage.classList.remove("hidden");
+            };
+            qrImage.src = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(data.tailscale.url)}`;
+          }
+        } else if (data.tailscale.installed) {
+          tailscaleSection.classList.add("hidden");
+          tailscaleLoginHint.classList.remove("hidden");
+        } else {
+          tailscaleSection.classList.add("hidden");
+          tailscaleLoginHint.classList.add("hidden");
+        }
+      }
       if (data.tunnel && !state.cloudMode) {
         renderTunnelUI(data.tunnel);
       }
@@ -797,7 +823,20 @@
   });
 
   connectPhoneBtn.addEventListener("click", () => {
+    initNetworkInfo();
     phoneModal.classList.remove("hidden");
+  });
+
+  copyTailscaleUrlBtn.addEventListener("click", async () => {
+    const val = tailscaleUrlInput.value;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      copyTailscaleUrlBtn.textContent = "Copied!";
+      setTimeout(() => { copyTailscaleUrlBtn.textContent = "Copy"; }, 1800);
+    } catch {
+      tailscaleUrlInput.select();
+    }
   });
 
   closePhoneModalBtn.addEventListener("click", () => {

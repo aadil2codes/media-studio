@@ -18,6 +18,7 @@ from media_engine import (
     get_job,
     get_preview_entry,
     get_stream_job,
+    get_tailscale_info,
     get_tunnel_status,
     inspect_media,
     list_downloaded_files,
@@ -314,6 +315,7 @@ def api_network_info():
         "is_local_client": is_local_client,
         "cloud_mode": CLOUD_MODE,
         "tunnel": get_tunnel_status(),
+        "tailscale": get_tailscale_info(port=port),
     })
 
 

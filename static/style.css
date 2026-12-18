@@ -942,6 +942,24 @@ textarea {
   border-top: 1px solid var(--border);
 }
 
+.tailscale-box {
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tailscale-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 600px) {
   .container {
     padding: 16px 12px 48px;
