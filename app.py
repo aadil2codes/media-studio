@@ -29,6 +29,14 @@ from media_engine import (
 )
 
 app = Flask(__name__)
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
+
+@app.after_request
+def add_no_cache_headers(response):
+    if response.mimetype in {"text/html", "application/javascript", "text/css"}:
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
 
 
 @app.get("/")

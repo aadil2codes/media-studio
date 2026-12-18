@@ -145,6 +145,25 @@
     }
   }
 
+  async function fetchJson(url, options) {
+    const res = await fetch(url, options);
+    const raw = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        res.status === 404
+          ? "Server needs a restart — close the old terminal window and run start_app.bat again."
+          : `Server error (${res.status}). Please refresh or restart start_app.bat.`
+      );
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status}).`);
+    }
+    return data;
+  }
+
   function showToast(msg) {
     if (!msg) {
       statusToast.classList.add("hidden");
@@ -254,7 +273,7 @@
     fetchBtn.querySelector(".btn-label").textContent = "Fetching...";
 
     try {
-      const res = await fetch("/api/inspect", {
+      const data = await fetchJson("/api/inspect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -263,10 +282,6 @@
           cookie_token: state.cookieToken,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not fetch media info.");
-      }
 
       state.media = data;
       state.duration = data.duration > 0 ? data.duration : 60;
@@ -492,15 +507,11 @@
         cookie_token: state.cookieToken,
       };
 
-      const res = await fetch("/api/prepare-stream", {
+      const data = await fetchJson("/api/prepare-stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to prepare browser download.");
-      }
 
       downloadBtn.disabled = false;
       progressStage.textContent = "Downloading in your browser (check Chrome Downloads / Ctrl+J)!";
