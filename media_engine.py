@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -52,12 +53,37 @@ def resolve_binary(name: str) -> str:
             if matches:
                 return str(matches[0])
 
+    if name == "cloudflared":
+        for candidate in (
+            r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
+            r"C:\Program Files\cloudflared\cloudflared.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+
+    if name == "ssh":
+        candidate = r"C:\Windows\System32\OpenSSH\ssh.exe"
+        if Path(candidate).is_file():
+            return candidate
+
     return name
 
 
 YTDLP_BIN = resolve_binary("yt-dlp")
 FFMPEG_BIN = resolve_binary("ffmpeg")
 NODE_BIN = shutil.which("node") or shutil.which("nodejs")
+CLOUDFLARED_BIN = resolve_binary("cloudflared")
+SSH_BIN = resolve_binary("ssh")
+
+TUNNEL_LOCK = threading.Lock()
+LHR_URL_RE = re.compile(r"https://[a-z0-9.-]+\.lhr\.life")
+CF_URL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")
+TUNNEL_STATE: dict[str, Any] = {
+    "proc": None,
+    "status": "stopped",
+    "url": None,
+    "error": None,
+}
 
 
 def detect_platform(url: str) -> str | None:
@@ -945,3 +971,141 @@ def resolve_downloaded_file(filename: str) -> Path | None:
     if target.parent != DOWNLOADS_DIR.resolve() or not target.is_file():
         return None
     return target
+
+
+def _has_binary(bin_path: str) -> bool:
+    return Path(bin_path).is_file() or shutil.which(bin_path) is not None
+
+
+def get_tunnel_status() -> dict[str, Any]:
+    """Return current Anywhere Tunnel status without exposing subprocess handle."""
+    with TUNNEL_LOCK:
+        proc = TUNNEL_STATE.get("proc")
+        if proc is not None and proc.poll() is not None:
+            TUNNEL_STATE["proc"] = None
+            if TUNNEL_STATE["status"] in {"starting", "running"}:
+                TUNNEL_STATE["status"] = "stopped"
+                TUNNEL_STATE["url"] = None
+        return {
+            "installed": _has_binary(SSH_BIN) or _has_binary(CLOUDFLARED_BIN),
+            "status": TUNNEL_STATE["status"],
+            "url": TUNNEL_STATE["url"],
+            "error": TUNNEL_STATE["error"],
+        }
+
+
+def stop_tunnel() -> dict[str, Any]:
+    """Stop active Anywhere Tunnel subprocess if running."""
+    with TUNNEL_LOCK:
+        proc = TUNNEL_STATE.get("proc")
+        TUNNEL_STATE["proc"] = None
+        TUNNEL_STATE["status"] = "stopped"
+        TUNNEL_STATE["url"] = None
+        TUNNEL_STATE["error"] = None
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    return get_tunnel_status()
+
+
+def _launch_tunnel_process(cmd: list[str], url_regex: re.Pattern[str], wait_seconds: float) -> dict[str, Any]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    with TUNNEL_LOCK:
+        TUNNEL_STATE["proc"] = proc
+        TUNNEL_STATE["status"] = "starting"
+        TUNNEL_STATE["url"] = None
+        TUNNEL_STATE["error"] = None
+
+    def _reader() -> None:
+        last_err_lines: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            last_err_lines.append(line)
+            if len(last_err_lines) > 10:
+                last_err_lines.pop(0)
+            match = url_regex.search(line)
+            if match:
+                with TUNNEL_LOCK:
+                    if TUNNEL_STATE.get("proc") is proc:
+                        TUNNEL_STATE["url"] = match.group(0)
+                        TUNNEL_STATE["status"] = "running"
+                        TUNNEL_STATE["error"] = None
+        rc = proc.wait()
+        with TUNNEL_LOCK:
+            if TUNNEL_STATE.get("proc") is proc:
+                TUNNEL_STATE["proc"] = None
+                if TUNNEL_STATE["status"] != "stopped":
+                    TUNNEL_STATE["status"] = "error" if rc != 0 else "stopped"
+                    if rc != 0 and not TUNNEL_STATE["error"]:
+                        TUNNEL_STATE["error"] = "\n".join(last_err_lines[-3:]) or "Tunnel exited."
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        st = get_tunnel_status()
+        if st["status"] in {"running", "error"}:
+            return st
+        time.sleep(0.25)
+    return get_tunnel_status()
+
+
+def start_tunnel(port: int = 5050, wait_seconds: float = 12.0) -> dict[str, Any]:
+    """Start a free HTTPS tunnel (localhost.run via SSH, or cloudflared fallback) for mobile data access."""
+    if CLOUD_MODE:
+        raise RuntimeError("Tunnel is only needed on local PC mode.")
+
+    current = get_tunnel_status()
+    if current["status"] == "running" and current["url"]:
+        return current
+
+    attempts: list[tuple[list[str], re.Pattern[str]]] = []
+    if _has_binary(SSH_BIN):
+        attempts.append((
+            [
+                SSH_BIN,
+                "-T",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=30",
+                "-R", f"80:127.0.0.1:{port}",
+                "nokey@localhost.run",
+            ],
+            LHR_URL_RE,
+        ))
+    if _has_binary(CLOUDFLARED_BIN):
+        attempts.append((
+            [CLOUDFLARED_BIN, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+            CF_URL_RE,
+        ))
+
+    if not attempts:
+        raise RuntimeError("No tunnel client (ssh or cloudflared) found on this PC.")
+
+    last_st: dict[str, Any] = current
+    for cmd, pattern in attempts:
+        stop_tunnel()
+        st = _launch_tunnel_process(cmd, pattern, wait_seconds=wait_seconds)
+        if st["status"] == "running" and st["url"]:
+            return st
+        last_st = st
+
+    return last_st
+
+
+atexit.register(stop_tunnel)

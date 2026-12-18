@@ -18,6 +18,7 @@ from media_engine import (
     get_job,
     get_preview_entry,
     get_stream_job,
+    get_tunnel_status,
     inspect_media,
     list_downloaded_files,
     prepare_direct_stream,
@@ -26,6 +27,8 @@ from media_engine import (
     save_cookies_txt,
     schedule_file_cleanup,
     start_download_job,
+    start_tunnel,
+    stop_tunnel,
 )
 
 app = Flask(__name__)
@@ -279,6 +282,25 @@ def get_lan_ip() -> str:
         sock.close()
 
 
+@app.get("/api/tunnel/status")
+def api_tunnel_status():
+    return jsonify(get_tunnel_status())
+
+
+@app.post("/api/tunnel/start")
+def api_tunnel_start():
+    port = int(os.environ.get("PORT", "5050"))
+    try:
+        return jsonify(start_tunnel(port=port))
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/tunnel/stop")
+def api_tunnel_stop():
+    return jsonify(stop_tunnel())
+
+
 @app.get("/api/network-info")
 def api_network_info():
     port = int(os.environ.get("PORT", "5050"))
@@ -291,6 +313,7 @@ def api_network_info():
         "local_url": f"http://127.0.0.1:{port}",
         "is_local_client": is_local_client,
         "cloud_mode": CLOUD_MODE,
+        "tunnel": get_tunnel_status(),
     })
 
 

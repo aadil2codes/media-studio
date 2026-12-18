@@ -68,10 +68,15 @@
 
   const phoneModal = document.getElementById("phoneModal");
   const closePhoneModalBtn = document.getElementById("closePhoneModalBtn");
+  const startTunnelBtn = document.getElementById("startTunnelBtn");
+  const stopTunnelBtn = document.getElementById("stopTunnelBtn");
+  const tunnelStatusText = document.getElementById("tunnelStatusText");
+  const qrSection = document.getElementById("qrSection");
   const qrImage = document.getElementById("qrImage");
   const qrFallback = document.getElementById("qrFallback");
   const mobileUrlInput = document.getElementById("mobileUrlInput");
   const copyMobileUrlBtn = document.getElementById("copyMobileUrlBtn");
+  const lanUrlText = document.getElementById("lanUrlText");
 
   const state = {
     media: null,
@@ -631,6 +636,44 @@
     fetch("/api/open-downloads", { method: "POST" });
   });
 
+  function renderTunnelUI(tunnel) {
+    if (!tunnel) return;
+    if (tunnel.status === "running" && tunnel.url) {
+      startTunnelBtn.classList.add("hidden");
+      stopTunnelBtn.classList.remove("hidden");
+      tunnelStatusText.textContent = "Live! Open this link on your phone over mobile data (4G/5G) or Wi-Fi.";
+      tunnelStatusText.classList.remove("hidden");
+      qrSection.classList.remove("hidden");
+      mobileUrlInput.value = tunnel.url;
+      qrImage.onload = () => {
+        qrFallback.classList.add("hidden");
+        qrImage.classList.remove("hidden");
+      };
+      qrImage.onerror = () => {
+        qrFallback.textContent = `Open ${tunnel.url} in your phone browser`;
+      };
+      qrImage.src = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(tunnel.url)}`;
+    } else if (tunnel.status === "starting") {
+      startTunnelBtn.disabled = true;
+      startTunnelBtn.textContent = "Creating link...";
+      stopTunnelBtn.classList.add("hidden");
+      tunnelStatusText.textContent = "Connecting free Anywhere Tunnel...";
+      tunnelStatusText.classList.remove("hidden");
+    } else {
+      startTunnelBtn.classList.remove("hidden");
+      startTunnelBtn.disabled = false;
+      startTunnelBtn.textContent = "Get Mobile Data Link (Free)";
+      stopTunnelBtn.classList.add("hidden");
+      qrSection.classList.add("hidden");
+      if (tunnel.error) {
+        tunnelStatusText.textContent = tunnel.error;
+        tunnelStatusText.classList.remove("hidden");
+      } else {
+        tunnelStatusText.classList.add("hidden");
+      }
+    }
+  }
+
   async function initNetworkInfo() {
     try {
       const res = await fetch("/api/network-info");
@@ -648,21 +691,37 @@
         openFolderBtn.classList.add("hidden");
       }
 
-      if (data.mobile_url && !state.cloudMode) {
-        mobileUrlInput.value = data.mobile_url;
-        qrImage.onload = () => {
-          qrFallback.classList.add("hidden");
-          qrImage.classList.remove("hidden");
-        };
-        qrImage.onerror = () => {
-          qrFallback.textContent = `Open ${data.mobile_url} in your phone browser`;
-        };
-        qrImage.src = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(data.mobile_url)}`;
+      if (data.mobile_url && lanUrlText) {
+        lanUrlText.textContent = data.mobile_url;
+      }
+      if (data.tunnel && !state.cloudMode) {
+        renderTunnelUI(data.tunnel);
       }
     } catch {
       // Ignore network info failure
     }
   }
+
+  startTunnelBtn.addEventListener("click", async () => {
+    startTunnelBtn.disabled = true;
+    startTunnelBtn.textContent = "Creating link...";
+    tunnelStatusText.textContent = "Starting free Anywhere Link (takes ~3–5 seconds)...";
+    tunnelStatusText.classList.remove("hidden");
+    try {
+      const data = await fetchJson("/api/tunnel/start", { method: "POST" });
+      renderTunnelUI(data);
+    } catch (err) {
+      startTunnelBtn.disabled = false;
+      startTunnelBtn.textContent = "Get Mobile Data Link (Free)";
+      tunnelStatusText.textContent = err.message;
+      tunnelStatusText.classList.remove("hidden");
+    }
+  });
+
+  stopTunnelBtn.addEventListener("click", async () => {
+    const data = await fetchJson("/api/tunnel/stop", { method: "POST" });
+    renderTunnelUI(data);
+  });
 
   async function initCookiesState() {
     if (!state.cookieToken) return;
