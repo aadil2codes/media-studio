@@ -35,6 +35,7 @@
 
   const summaryType = document.getElementById("summaryType");
   const summaryRange = document.getElementById("summaryRange");
+  const summarySize = document.getElementById("summarySize");
   const downloadBtn = document.getElementById("downloadBtn");
 
   const progressBox = document.getElementById("progressBox");
@@ -231,21 +232,32 @@
   }
 
   function updateSummary() {
+    let baseBytes = 0;
+
     if (state.mode === "video") {
-      const qLabel = qualitySelect.options[qualitySelect.selectedIndex]?.textContent || "Full HD (1080p)";
-      summaryType.textContent = `Video — ${qLabel}`;
+      const selOpt = qualitySelect.options[qualitySelect.selectedIndex];
+      const baseLabel = selOpt?.dataset.baseLabel || selOpt?.textContent || "Full HD (1080p)";
+      baseBytes = Number(selOpt?.dataset.sizeBytes || 0);
+      summaryType.textContent = `Video — ${baseLabel}`;
     } else {
-      const aFmt = audioFormatSelect.value.toUpperCase();
-      summaryType.textContent = `Voice / Audio (${aFmt})`;
+      const aFmt = audioFormatSelect.value;
+      summaryType.textContent = `Voice / Audio (${aFmt.toUpperCase()})`;
+      baseBytes = Number(state.media?.audio_sizes?.[aFmt] || 0);
     }
 
     if (clipToggle.checked) {
       summaryRange.textContent = `Clip ${formatTime(state.clipStart)} → ${formatTime(state.clipEnd)}`;
       downloadBtn.textContent = state.mode === "audio" ? "Extract & Download Voice Clip" : "Download Video Clip";
+      if (baseBytes > 0 && state.duration > 0) {
+        const clipRatio = Math.max(0.01, (state.clipEnd - state.clipStart) / state.duration);
+        baseBytes = Math.round(baseBytes * clipRatio);
+      }
     } else {
       summaryRange.textContent = "Entire Media";
       downloadBtn.textContent = state.mode === "audio" ? "Convert & Download Voice" : "Download Full Video";
     }
+
+    summarySize.textContent = baseBytes > 0 ? `~${formatBytes(baseBytes)}` : "Calculating on stream";
   }
 
   pasteBtn.addEventListener("click", async () => {
@@ -294,16 +306,30 @@
       mediaTitle.textContent = data.title;
       mediaUploader.textContent = data.uploader ? `By ${data.uploader}` : "";
 
-      // Populate qualities, defaulting to 1080p Full HD if present
+      // Populate qualities with estimated MB sizes, defaulting to 1080p Full HD if present
       qualitySelect.innerHTML = "";
       for (const q of data.qualities || []) {
         const opt = document.createElement("option");
         opt.value = q.value;
         opt.textContent = q.label;
+        opt.dataset.baseLabel = q.base_label || q.label;
+        opt.dataset.sizeBytes = String(q.size_bytes || 0);
         qualitySelect.appendChild(opt);
       }
       if ([...qualitySelect.options].some((o) => o.value === "1080")) {
         qualitySelect.value = "1080";
+      }
+
+      // Populate audio option labels with estimated MB sizes
+      const audioBaseLabels = {
+        mp3: "MP3 — Best Quality (Universal)",
+        m4a: "M4A — AAC High Efficiency",
+        wav: "WAV — Uncompressed Lossless",
+      };
+      for (const opt of audioFormatSelect.options) {
+        const bytes = Number(data.audio_sizes?.[opt.value] || 0);
+        const base = audioBaseLabels[opt.value] || opt.value.toUpperCase();
+        opt.textContent = bytes > 0 ? `${base} — ~${formatBytes(bytes)}` : base;
       }
 
       // Preview video (HTML5 stream, or YouTube embed fallback, or thumbnail)

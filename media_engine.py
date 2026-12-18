@@ -160,9 +160,70 @@ def _pick_preview_stream(info: dict[str, Any]) -> tuple[str | None, dict[str, st
     return None, {}
 
 
-def _extract_available_qualities(info: dict[str, Any]) -> list[dict[str, str]]:
-    """Build sorted video quality options based on available streams."""
+def _estimate_format_bytes(fmt: dict[str, Any] | None, duration: float) -> int:
+    if not fmt:
+        return 0
+    exact = fmt.get("filesize") or fmt.get("filesize_approx")
+    if exact and exact > 0:
+        return int(exact)
+    rate_kbps = fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr") or 0
+    if rate_kbps > 0 and duration > 0:
+        return int(rate_kbps * 125 * duration)
+    return 0
+
+
+def format_size_approx(size_bytes: int) -> str:
+    if not size_bytes or size_bytes <= 0:
+        return ""
+    kb = size_bytes / 1024
+    if kb < 1024:
+        return f"~{max(1, round(kb))} KB"
+    mb = kb / 1024
+    if mb < 10:
+        return f"~{mb:.1f} MB"
+    if mb < 1024:
+        return f"~{round(mb)} MB"
+    return f"~{mb / 1024:.2f} GB"
+
+
+def _pick_best_audio_format(formats: list[dict[str, Any]]) -> dict[str, Any] | None:
+    audio_only = [
+        f for f in formats
+        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
+    ]
+    if not audio_only:
+        return None
+    audio_only.sort(
+        key=lambda f: (1 if f.get("ext") == "m4a" else 0, f.get("abr") or f.get("tbr") or 0),
+        reverse=True,
+    )
+    return audio_only[0]
+
+
+def _pick_video_for_height(formats: list[dict[str, Any]], max_height: int | None) -> dict[str, Any] | None:
+    candidates = [
+        f for f in formats
+        if f.get("height") and f.get("vcodec") not in (None, "none")
+        and (max_height is None or int(f["height"]) <= max_height)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda f: (
+            int(f.get("height") or 0),
+            1 if str(f.get("vcodec") or "").startswith("avc") else 0,
+            1 if f.get("ext") == "mp4" else 0,
+            f.get("tbr") or 0,
+        ),
+        reverse=True,
+    )
+    return candidates[0]
+
+
+def _extract_available_qualities(info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build sorted video quality options with estimated MB file sizes."""
     formats = info.get("formats") or []
+    duration = float(info.get("duration") or 0)
     heights = {
         int(f["height"])
         for f in formats
@@ -170,25 +231,61 @@ def _extract_available_qualities(info: dict[str, Any]) -> list[dict[str, str]]:
     }
 
     presets = [
-        ("best", "Best Available (Auto Max)"),
-        ("2160", "4K Ultra HD (2160p)"),
-        ("1440", "2K QHD (1440p)"),
-        ("1080", "Full HD (1080p)"),
-        ("720", "HD (720p)"),
-        ("480", "SD (480p)"),
-        ("360", "Data Saver (360p)"),
+        ("best", "Best Available (Auto Max)", None),
+        ("2160", "4K Ultra HD (2160p)", 2160),
+        ("1440", "2K QHD (1440p)", 1440),
+        ("1080", "Full HD (1080p)", 1080),
+        ("720", "HD (720p)", 720),
+        ("480", "SD (480p)", 480),
+        ("360", "Data Saver (360p)", 360),
     ]
 
     if not heights:
-        return [{"value": "best", "label": "Best Available (Auto Max)"}, {"value": "1080", "label": "Full HD (1080p)"}, {"value": "720", "label": "HD (720p)"}]
+        return [
+            {"value": "best", "label": "Best Available (Auto Max)", "base_label": "Best Available (Auto Max)", "size_bytes": 0, "size_label": ""},
+            {"value": "1080", "label": "Full HD (1080p)", "base_label": "Full HD (1080p)", "size_bytes": 0, "size_label": ""},
+            {"value": "720", "label": "HD (720p)", "base_label": "HD (720p)", "size_bytes": 0, "size_label": ""},
+        ]
+
+    best_audio = _pick_best_audio_format(formats)
+    audio_bytes = _estimate_format_bytes(best_audio, duration)
 
     max_h = max(heights)
-    options = [presets[0]]
-    for val, label in presets[1:]:
-        h_num = int(val)
-        if h_num <= max_h or val in {"1080", "720"}:
-            options.append({"value": val, "label": label})
+    options: list[dict[str, Any]] = []
+    for val, base_label, target_h in presets:
+        if target_h is not None and target_h > max_h and val not in {"1080", "720"}:
+            continue
+
+        chosen = _pick_video_for_height(formats, target_h)
+        size_bytes = 0
+        if chosen:
+            v_bytes = _estimate_format_bytes(chosen, duration)
+            if v_bytes > 0:
+                has_audio = chosen.get("acodec") not in (None, "none")
+                size_bytes = v_bytes if has_audio else (v_bytes + audio_bytes)
+
+        size_label = format_size_approx(size_bytes)
+        display_label = f"{base_label} — {size_label}" if size_label else base_label
+        options.append({
+            "value": val,
+            "label": display_label,
+            "base_label": base_label,
+            "size_bytes": size_bytes,
+            "size_label": size_label,
+        })
     return options
+
+
+def _estimate_audio_sizes(info: dict[str, Any]) -> dict[str, int]:
+    duration = float(info.get("duration") or 0)
+    if duration <= 0:
+        return {"mp3": 0, "m4a": 0, "wav": 0}
+    formats = info.get("formats") or []
+    best_audio = _pick_best_audio_format(formats)
+    m4a_bytes = _estimate_format_bytes(best_audio, duration) or int(192 * 125 * duration)
+    mp3_bytes = int(256 * 125 * duration)
+    wav_bytes = int(176400 * duration)
+    return {"mp3": mp3_bytes, "m4a": m4a_bytes, "wav": wav_bytes}
 
 
 def _safe_cookie_path(cookie_token: str) -> Path | None:
@@ -387,6 +484,7 @@ def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -
         "duration": duration,
         "thumbnail": info.get("thumbnail") or "",
         "qualities": _extract_available_qualities(info),
+        "audio_sizes": _estimate_audio_sizes(info),
         "preview_url": f"/api/stream/{preview_token}" if preview_token else None,
         "webpage_url": info.get("webpage_url") or url.strip(),
     }
