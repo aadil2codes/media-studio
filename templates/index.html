@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#6366f1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/static/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="apple-touch-icon" href="/static/icon.svg">
+  <title>Personal Media Studio — Free YouTube & Instagram Downloader</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <main class="container">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="5 3 19 12 5 21 5 3"></polygon>
+          </svg>
+        </div>
+        <div>
+          <h1>Personal Media Studio</h1>
+          <p class="subtitle">100% Free Local Downloader, Voice Extractor &amp; Full HD Clipper</p>
+        </div>
+      </div>
+
+      <div class="platform-pills">
+        <span class="pill pill-yt">YouTube</span>
+        <span class="pill pill-ig">Instagram</span>
+        <span id="cloudBadge" class="pill pill-cloud hidden">Cloud Mode</span>
+        <button id="connectPhoneBtn" class="btn btn-secondary btn-sm" type="button" title="Open this app on your mobile phone">
+          Use on Phone
+        </button>
+        <button id="openFolderBtn" class="btn btn-ghost btn-sm" title="Open saved downloads folder">
+          Open Downloads Folder
+        </button>
+      </div>
+    </header>
+
+    <!-- Step 1: URL Input -->
+    <section class="card url-card">
+      <div class="url-row">
+        <div class="input-wrap">
+          <input
+            id="urlInput"
+            type="url"
+            placeholder="Paste any YouTube or Instagram link here (Video, Short, Reel, Post)..."
+            autocomplete="off"
+          >
+          <button id="pasteBtn" class="btn-inline" type="button" title="Paste from clipboard">Paste</button>
+        </div>
+        <button id="fetchBtn" class="btn btn-primary" type="button">
+          <span class="btn-label">Fetch Media</span>
+        </button>
+      </div>
+
+      <div class="url-meta-row">
+        <div class="cookies-wrap">
+          <span id="browserCookiesGroup" class="cookies-group">
+            <label for="cookiesSelect">Browser Cookies:</label>
+            <select id="cookiesSelect">
+              <option value="">None (Public links)</option>
+              <option value="chrome">Chrome</option>
+              <option value="edge">Microsoft Edge</option>
+              <option value="firefox">Firefox</option>
+              <option value="brave">Brave</option>
+            </select>
+          </span>
+          <button id="cookiesTxtBtn" class="btn btn-ghost btn-xs" type="button">
+            cookies.txt (Optional)
+          </button>
+          <span id="cookiesSavedPill" class="pill pill-ok hidden">Cookies Loaded</span>
+        </div>
+        <div id="statusToast" class="status-toast hidden"></div>
+      </div>
+    </section>
+
+    <!-- Step 2 & 3: Workspace (hidden until a link is fetched) -->
+    <section id="workspace" class="workspace hidden">
+      <div class="workspace-grid">
+        <!-- Left: Visual Video Preview + Timeline Clipper -->
+        <div class="card preview-card">
+          <div class="media-header">
+            <span id="platformBadge" class="badge">YouTube</span>
+            <span id="durationBadge" class="badge badge-muted">00:00</span>
+          </div>
+          <h2 id="mediaTitle" class="media-title">Loading...</h2>
+          <p id="mediaUploader" class="media-uploader"></p>
+
+          <div class="video-stage">
+            <video id="previewVideo" controls playsinline preload="metadata"></video>
+            <div id="previewFallback" class="preview-fallback hidden">
+              <img id="fallbackThumb" alt="Thumbnail preview">
+              <p>Live stream preview unavailable for this link — you can still download or clip by entering timestamps below.</p>
+            </div>
+          </div>
+
+          <!-- Interactive Clipper Controls -->
+          <div class="clipper-box">
+            <div class="clipper-header">
+              <label class="toggle-label">
+                <input id="clipToggle" type="checkbox">
+                <span class="toggle-switch"></span>
+                <span>Clip Specific Portion (e.g. 10s to 20s)</span>
+              </label>
+              <span id="clipLengthBadge" class="clip-length hidden">10.0s selected</span>
+            </div>
+
+            <div id="clipControls" class="clip-controls disabled">
+              <div class="range-track-wrap">
+                <div class="range-track-bg"></div>
+                <div id="rangeTrackFill" class="range-track-fill"></div>
+                <input id="rangeStart" type="range" min="0" max="100" step="0.1" value="0">
+                <input id="rangeEnd" type="range" min="0" max="100" step="0.1" value="10">
+              </div>
+
+              <div class="time-inputs-grid">
+                <div class="time-field">
+                  <label for="startInput">Start Time (sec or MM:SS)</label>
+                  <div class="time-input-row">
+                    <input id="startInput" type="text" value="0:00">
+                    <button id="setStartBtn" class="btn btn-ghost btn-xs" type="button" title="Use current video time">Use Playhead</button>
+                  </div>
+                </div>
+                <div class="time-field">
+                  <label for="endInput">End Time (sec or MM:SS)</label>
+                  <div class="time-input-row">
+                    <input id="endInput" type="text" value="0:10">
+                    <button id="setEndBtn" class="btn btn-ghost btn-xs" type="button" title="Use current video time">Use Playhead</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="clip-preview-actions">
+                <button id="previewClipBtn" class="btn btn-secondary btn-sm" type="button">
+                  Preview Selected Clip
+                </button>
+                <span class="hint-text">Tip: Scrub the video above and click "Use Playhead" to mark exact start &amp; end points.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Output Format, Quality & Download -->
+        <div class="card export-card">
+          <h3>Export Settings</h3>
+
+          <div class="mode-tabs">
+            <button class="mode-tab active" data-mode="video" type="button">
+              <strong>Video (MP4)</strong>
+              <span>Full HD / Best Quality</span>
+            </button>
+            <button class="mode-tab" data-mode="audio" type="button">
+              <strong>Voice / Audio</strong>
+              <span>Extract MP3 / M4A / WAV</span>
+            </button>
+          </div>
+
+          <div id="videoOptions" class="option-panel">
+            <label for="qualitySelect">Video Resolution</label>
+            <select id="qualitySelect"></select>
+            <p class="option-note">Merges highest-quality video &amp; audio streams locally via FFmpeg in MP4 format.</p>
+          </div>
+
+          <div id="audioOptions" class="option-panel hidden">
+            <label for="audioFormatSelect">Audio / Voice Format</label>
+            <select id="audioFormatSelect">
+              <option value="mp3" selected>MP3 — Best Quality (Universal)</option>
+              <option value="m4a">M4A — AAC High Efficiency</option>
+              <option value="wav">WAV — Uncompressed Lossless</option>
+            </select>
+            <p class="option-note">Converts video speech/music cleanly into an audio file. Works with Clip mode too!</p>
+          </div>
+
+          <div class="summary-box">
+            <div class="summary-row">
+              <span>Output Type</span>
+              <strong id="summaryType">Full HD Video (MP4)</strong>
+            </div>
+            <div class="summary-row">
+              <span>Range</span>
+              <strong id="summaryRange">Entire Video</strong>
+            </div>
+            <div class="summary-row">
+              <span>Cost</span>
+              <strong id="costLabel" class="free-tag">100% Free</strong>
+            </div>
+          </div>
+
+          <label class="autoclean-row">
+            <input id="autoCleanToggle" type="checkbox">
+            <span>Auto-delete server copy after download (saves storage)</span>
+          </label>
+
+          <button id="downloadBtn" class="btn btn-primary btn-lg" type="button">
+            Download Now
+          </button>
+
+          <!-- Progress & Result Box -->
+          <div id="progressBox" class="progress-box hidden">
+            <div class="progress-top">
+              <span id="progressStage">Preparing...</span>
+              <span id="progressPct">0%</span>
+            </div>
+            <div class="progress-bar-bg">
+              <div id="progressBarFill" class="progress-bar-fill"></div>
+            </div>
+            <div id="progressResult" class="progress-result hidden">
+              <a id="manualDownloadLink" class="btn btn-success btn-sm" href="#" download>Save File Again</a>
+              <span id="resultFileInfo" class="result-file-info"></span>
+            </div>
+            <div id="progressError" class="progress-error hidden"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Recent Downloads -->
+    <section class="card history-card">
+      <div class="history-header">
+        <div>
+          <h3>Recent Downloads</h3>
+          <p id="downloadsPathLabel" class="muted-small"></p>
+        </div>
+        <button id="refreshHistoryBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+      </div>
+      <div id="historyList" class="history-list">
+        <p class="empty-history">No downloads yet. Paste a YouTube or Instagram link above to get started!</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- Connect Phone Modal -->
+  <div id="phoneModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Open on Your Mobile Phone</h3>
+        <button id="closePhoneModalBtn" class="btn btn-ghost btn-xs" type="button">Close</button>
+      </div>
+      <p class="modal-desc">
+        Connect your phone to the <strong>same Wi-Fi</strong> as this PC, then scan the QR code or open the link below in Chrome / Safari.
+        You can also tap <strong>Add to Home Screen</strong> on your phone to install it like a native app!
+      </p>
+      <div class="qr-box">
+        <img id="qrImage" alt="QR Code to open on mobile" class="hidden">
+        <div id="qrFallback" class="qr-fallback">Loading mobile address...</div>
+      </div>
+      <div class="mobile-url-row">
+        <input id="mobileUrlInput" type="text" readonly value="">
+        <button id="copyMobileUrlBtn" class="btn btn-primary btn-sm" type="button">Copy Link</button>
+      </div>
+      <p class="modal-tip">
+        Note: If your phone cannot connect on first try, allow Python / Port <code>5050</code> in Windows Defender Firewall for Private networks.
+      </p>
+    </div>
+  </div>
+
+  <!-- Cookies.txt Modal -->
+  <div id="cookiesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Upload or Paste cookies.txt</h3>
+        <button id="closeCookiesModalBtn" class="btn btn-ghost btn-xs" type="button">Close</button>
+      </div>
+      <p class="modal-desc">
+        If YouTube says <em>"Sign in to confirm you're not a bot"</em> or an Instagram Reel needs login on a cloud server,
+        export <code>cookies.txt</code> (Netscape format) from your browser and upload or paste it below.
+      </p>
+      <input id="cookiesFileInput" type="file" accept=".txt">
+      <textarea id="cookiesTextarea" rows="6" placeholder="# Netscape HTTP Cookie File..."></textarea>
+      <div class="cookies-modal-actions">
+        <button id="saveCookiesBtn" class="btn btn-primary btn-sm" type="button">Save Cookies</button>
+        <button id="clearCookiesBtn" class="btn btn-danger btn-sm" type="button">Clear Saved Cookies</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

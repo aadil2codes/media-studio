@@ -1,0 +1,6 @@
+downloads/
+.cookies_tmp/
+__pycache__/
+*.pyc
+.git/
+start_app.bat

@@ -1,0 +1,591 @@
+"""Core media inspection, streaming lookup, downloading, audio extraction, and clipping engine."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+BASE_DIR = Path(__file__).resolve().parent
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+COOKIES_DIR = BASE_DIR / ".cookies_tmp"
+COOKIES_DIR.mkdir(parents=True, exist_ok=True)
+
+CLOUD_MODE = os.environ.get("CLOUD_MODE", "0") == "1"
+ALLOWED_COOKIES_BROWSERS = {"", "chrome", "edge", "firefox", "brave", "opera"}
+SUPPORTED_AUDIO_FORMATS = {"mp3", "m4a", "wav"}
+SUPPORTED_QUALITIES = {"best", "2160", "1440", "1080", "720", "480", "360"}
+
+PREVIEW_CACHE: dict[str, dict[str, Any]] = {}
+PREVIEW_LOCK = threading.Lock()
+PREVIEW_TTL_SECONDS = 3600
+
+JOBS: dict[str, dict[str, Any]] = {}
+JOBS_LOCK = threading.Lock()
+
+PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+
+def resolve_binary(name: str) -> str:
+    """Resolve binary path via PATH or common Windows install locations."""
+    found = shutil.which(name)
+    if found:
+        return found
+
+    if name in {"ffmpeg", "ffprobe"}:
+        winget_root = Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages"
+        if winget_root.exists():
+            matches = list(winget_root.glob(f"Gyan.FFmpeg*/**/bin/{name}.exe"))
+            if matches:
+                return str(matches[0])
+
+    return name
+
+
+YTDLP_BIN = resolve_binary("yt-dlp")
+FFMPEG_BIN = resolve_binary("ffmpeg")
+
+
+def detect_platform(url: str) -> str | None:
+    """Validate and classify a URL as 'youtube' or 'instagram'."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+
+    host = parsed.netloc.lower().split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if host.startswith("m."):
+        host = host[2:]
+
+    if host in {"youtube.com", "youtu.be", "youtube-nocookie.com", "music.youtube.com"}:
+        return "youtube"
+    if host in {"instagram.com", "instagr.am"}:
+        return "instagram"
+    return None
+
+
+def sanitize_filename(name: str, max_len: int = 80) -> str:
+    """Convert a media title into a safe Windows filename stem."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", name or "media")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        cleaned = "media"
+    return cleaned[:max_len].rstrip(" .")
+
+
+def format_timestamp_tag(seconds: float) -> str:
+    """Format seconds into a compact filename-safe timestamp like 10s or 1m05s."""
+    total = max(0.0, float(seconds))
+    mins = int(total // 60)
+    secs = total - mins * 60
+    if mins > 0:
+        if abs(secs - round(secs)) < 0.05:
+            return f"{mins}m{int(round(secs)):02d}s"
+        return f"{mins}m{secs:04.1f}s"
+    if abs(secs - round(secs)) < 0.05:
+        return f"{int(round(secs))}s"
+    return f"{secs:.1f}s"
+
+
+def _prune_preview_cache() -> None:
+    now = time.time()
+    with PREVIEW_LOCK:
+        expired = [k for k, v in PREVIEW_CACHE.items() if now - v["created_at"] > PREVIEW_TTL_SECONDS]
+        for k in expired:
+            PREVIEW_CACHE.pop(k, None)
+
+
+def get_preview_entry(token: str) -> dict[str, Any] | None:
+    """Retrieve cached preview stream info by token."""
+    _prune_preview_cache()
+    with PREVIEW_LOCK:
+        return PREVIEW_CACHE.get(token)
+
+
+def _pick_preview_stream(info: dict[str, Any]) -> tuple[str | None, dict[str, str]]:
+    """Select the best progressive MP4 format with both video and audio for browser preview."""
+    formats = info.get("formats") or []
+    progressive_mp4 = [
+        f
+        for f in formats
+        if f.get("url")
+        and f.get("ext") == "mp4"
+        and f.get("vcodec") not in (None, "none")
+        and f.get("acodec") not in (None, "none")
+        and f.get("protocol", "").startswith("http")
+    ]
+
+    if progressive_mp4:
+        progressive_mp4.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        # Prefer 720p or 360p for snappy scrubbing if 1080p progressive exists, otherwise highest progressive
+        preferred = next((f for f in progressive_mp4 if (f.get("height") or 0) <= 720), progressive_mp4[0])
+        return preferred["url"], dict(preferred.get("http_headers") or {})
+
+    # Fallback: any progressive http format
+    progressive_any = [
+        f
+        for f in formats
+        if f.get("url")
+        and f.get("vcodec") not in (None, "none")
+        and f.get("acodec") not in (None, "none")
+        and f.get("protocol", "").startswith("http")
+    ]
+    if progressive_any:
+        progressive_any.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        chosen = progressive_any[0]
+        return chosen["url"], dict(chosen.get("http_headers") or {})
+
+    if info.get("url") and str(info.get("protocol", "")).startswith("http"):
+        return info["url"], dict(info.get("http_headers") or {})
+
+    return None, {}
+
+
+def _extract_available_qualities(info: dict[str, Any]) -> list[dict[str, str]]:
+    """Build sorted video quality options based on available streams."""
+    formats = info.get("formats") or []
+    heights = {
+        int(f["height"])
+        for f in formats
+        if f.get("height") and f.get("vcodec") not in (None, "none")
+    }
+
+    presets = [
+        ("best", "Best Available (Auto Max)"),
+        ("2160", "4K Ultra HD (2160p)"),
+        ("1440", "2K QHD (1440p)"),
+        ("1080", "Full HD (1080p)"),
+        ("720", "HD (720p)"),
+        ("480", "SD (480p)"),
+        ("360", "Data Saver (360p)"),
+    ]
+
+    if not heights:
+        return [{"value": "best", "label": "Best Available (Auto Max)"}, {"value": "1080", "label": "Full HD (1080p)"}, {"value": "720", "label": "HD (720p)"}]
+
+    max_h = max(heights)
+    options = [presets[0]]
+    for val, label in presets[1:]:
+        h_num = int(val)
+        if h_num <= max_h or val in {"1080", "720"}:
+            options.append({"value": val, "label": label})
+    return options
+
+
+def _safe_cookie_path(cookie_token: str) -> Path | None:
+    if not cookie_token or not re.fullmatch(r"[a-f0-9]{16,64}", cookie_token):
+        return None
+    target = (COOKIES_DIR / f"{cookie_token}.txt").resolve()
+    if target.parent != COOKIES_DIR.resolve():
+        return None
+    return target
+
+
+def save_cookies_txt(content: str, cookie_token: str = "") -> str:
+    """Save uploaded Netscape cookies.txt content to a temporary token-scoped file."""
+    cleaned = (content or "").strip()
+    if not cleaned:
+        raise ValueError("Cookies content is empty.")
+    if len(cleaned.encode("utf-8", errors="ignore")) > 512 * 1024:
+        raise ValueError("Cookies file is too large (max 512 KB).")
+
+    token = cookie_token if _safe_cookie_path(cookie_token) else uuid.uuid4().hex
+    path = _safe_cookie_path(token)
+    assert path is not None
+    path.write_text(cleaned + "\n", encoding="utf-8")
+    return token
+
+
+def resolve_cookies_file(cookie_token: str) -> Path | None:
+    path = _safe_cookie_path(cookie_token)
+    if path and path.is_file():
+        return path
+    return None
+
+
+def delete_cookies_file(cookie_token: str) -> bool:
+    path = _safe_cookie_path(cookie_token)
+    if path and path.is_file():
+        path.unlink()
+        return True
+    return False
+
+
+def cleanup_stale_files(max_age_seconds: int = 1800) -> int:
+    """Remove temporary downloads and expired cookies older than max_age_seconds."""
+    now = time.time()
+    removed = 0
+    for folder, ttl in ((DOWNLOADS_DIR, max_age_seconds), (COOKIES_DIR, 86400)):
+        if not folder.exists():
+            continue
+        for item in folder.iterdir():
+            if item.is_file():
+                try:
+                    if now - item.stat().st_mtime > ttl:
+                        item.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+def schedule_file_cleanup(filename: str, delay_seconds: int = 30) -> None:
+    """Delete a downloaded file after a short delay so mobile/browser transfers complete."""
+    def _delete() -> None:
+        time.sleep(max(1, delay_seconds))
+        target = resolve_downloaded_file(filename)
+        if target:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+    threading.Thread(target=_delete, daemon=True).start()
+
+
+def _base_ytdlp_cmd(cookies_browser: str, cookie_token: str = "") -> list[str]:
+    cmd = [YTDLP_BIN, "--no-playlist", "--no-warnings"]
+    if FFMPEG_BIN and os.path.sep in FFMPEG_BIN:
+        cmd.extend(["--ffmpeg-location", str(Path(FFMPEG_BIN).parent)])
+    cookie_path = resolve_cookies_file(cookie_token)
+    if cookie_path:
+        cmd.extend(["--cookies", str(cookie_path)])
+    elif not CLOUD_MODE and cookies_browser and cookies_browser in ALLOWED_COOKIES_BROWSERS:
+        cmd.extend(["--cookies-from-browser", cookies_browser])
+    return cmd
+
+
+def inspect_media(url: str, cookies_browser: str = "", cookie_token: str = "") -> dict[str, Any]:
+    """Fetch video metadata and a temporary stream token without downloading the whole file."""
+    platform = detect_platform(url)
+    if not platform:
+        raise ValueError("Please enter a valid YouTube or Instagram link.")
+
+    if CLOUD_MODE:
+        cleanup_stale_files()
+
+    cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + ["--dump-single-json", url.strip()]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "Failed to inspect URL.").strip()
+        if "cookies" in err.lower() or "login" in err.lower() or "sign in" in err.lower() or "bot" in err.lower():
+            hint = (
+                "Tip: Upload/paste a cookies.txt file under 'Cookies (optional)' to pass YouTube/Instagram checks."
+                if CLOUD_MODE
+                else "Tip: Choose your browser in 'Browser Cookies' or upload cookies.txt and try again."
+            )
+            raise RuntimeError(f"{err}\n\n{hint}")
+        raise RuntimeError(err.splitlines()[-1] if err else "Could not fetch media metadata.")
+
+    raw = proc.stdout.strip()
+    if not raw:
+        raise RuntimeError("No metadata returned for this URL.")
+
+    info = json.loads(raw)
+    # Handle single-entry playlist wrappers (common on Instagram carousels)
+    if info.get("_type") == "playlist" and info.get("entries"):
+        first_entry = next((e for e in info["entries"] if e), None)
+        if first_entry:
+            info = first_entry
+
+    stream_url, stream_headers = _pick_preview_stream(info)
+    preview_token = None
+    if stream_url:
+        _prune_preview_cache()
+        preview_token = uuid.uuid4().hex
+        with PREVIEW_LOCK:
+            PREVIEW_CACHE[preview_token] = {
+                "url": stream_url,
+                "headers": stream_headers,
+                "created_at": time.time(),
+            }
+
+    duration = float(info.get("duration") or 0)
+    return {
+        "platform": platform,
+        "id": info.get("id") or "",
+        "title": info.get("title") or info.get("fulltitle") or "Untitled Media",
+        "uploader": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+        "duration": duration,
+        "thumbnail": info.get("thumbnail") or "",
+        "qualities": _extract_available_qualities(info),
+        "preview_url": f"/api/stream/{preview_token}" if preview_token else None,
+        "webpage_url": info.get("webpage_url") or url.strip(),
+    }
+
+
+def _update_job(job_id: str, **fields: Any) -> None:
+    with JOBS_LOCK:
+        if job_id in JOBS:
+            JOBS[job_id].update(fields)
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    """Return a copy of job state."""
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        return dict(job) if job else None
+
+
+def _build_format_selector(quality: str) -> str:
+    if quality == "best":
+        return "bestvideo+bestaudio/best"
+    return (
+        f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={quality}]+bestaudio/"
+        f"best[height<={quality}]/best"
+    )
+
+
+def _unique_output_stem(base_stem: str, ext: str) -> Path:
+    candidate = DOWNLOADS_DIR / f"{base_stem}.{ext}"
+    if not candidate.exists():
+        return DOWNLOADS_DIR / base_stem
+    counter = 2
+    while (DOWNLOADS_DIR / f"{base_stem}_{counter}.{ext}").exists():
+        counter += 1
+    return DOWNLOADS_DIR / f"{base_stem}_{counter}"
+
+
+def _run_download_worker(job_id: str, params: dict[str, Any]) -> None:
+    url = params["url"]
+    mode = params["mode"]
+    quality = params["quality"]
+    audio_format = params["audio_format"]
+    clip_enabled = params["clip_enabled"]
+    start_time = params["start_time"]
+    end_time = params["end_time"]
+    cookies_browser = params["cookies_browser"]
+    cookie_token = params.get("cookie_token", "")
+    title = params.get("title") or "media"
+
+    try:
+        _update_job(job_id, status="downloading", progress=5.0, stage="Preparing download...")
+
+        safe_title = sanitize_filename(title)
+        if clip_enabled:
+            clip_tag = f"_clip_{format_timestamp_tag(start_time)}-{format_timestamp_tag(end_time)}"
+        else:
+            clip_tag = ""
+
+        if mode == "audio":
+            target_ext = audio_format
+            quality_tag = "_voice"
+        else:
+            target_ext = "mp4"
+            quality_tag = "_best" if quality == "best" else f"_{quality}p"
+
+        stem_path = _unique_output_stem(f"{safe_title}{quality_tag}{clip_tag}", target_ext)
+        output_template = f"{stem_path}.%(ext)s"
+
+        cmd = _base_ytdlp_cmd(cookies_browser, cookie_token=cookie_token) + ["--newline"]
+
+        if mode == "audio":
+            cmd.extend([
+                "-f", "bestaudio/best",
+                "-x",
+                "--audio-format", audio_format,
+                "--audio-quality", "0",
+            ])
+        else:
+            cmd.extend([
+                "-f", _build_format_selector(quality),
+                "-S", "res,vcodec:h264,acodec:m4a",
+                "--merge-output-format", "mp4",
+            ])
+
+        if clip_enabled:
+            cmd.extend([
+                "--download-sections", f"*{start_time:.2f}-{end_time:.2f}",
+                "--force-keyframes-at-cuts",
+            ])
+
+        cmd.extend(["-o", output_template, url])
+
+        _update_job(
+            job_id,
+            stage="Clipping & converting..." if clip_enabled else ("Extracting voice audio..." if mode == "audio" else "Downloading video..."),
+            progress=12.0,
+        )
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        last_lines: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            last_lines.append(line)
+            if len(last_lines) > 25:
+                last_lines.pop(0)
+
+            match = PROGRESS_RE.search(line)
+            if match:
+                pct = float(match.group(1))
+                mapped = 12.0 + (pct * 0.78)
+                _update_job(job_id, progress=round(mapped, 1), stage=f"Downloading... {pct:.1f}%")
+            elif "[Merger]" in line or "[VideoRemuxer]" in line:
+                _update_job(job_id, status="processing", progress=92.0, stage="Merging Full HD video & audio...")
+            elif "[ExtractAudio]" in line:
+                _update_job(job_id, status="processing", progress=92.0, stage=f"Converting to {audio_format.upper()} voice...")
+            elif "ffmpeg" in line.lower() and clip_enabled:
+                _update_job(job_id, status="processing", progress=90.0, stage="Trimming exact clip...")
+
+        rc = proc.wait()
+        if rc != 0:
+            err_msg = "\n".join(last_lines[-6:]) or f"yt-dlp exited with code {rc}"
+            raise RuntimeError(err_msg)
+
+        final_file = Path(f"{stem_path}.{target_ext}")
+        if not final_file.exists():
+            # Search for matching stem in case yt-dlp emitted a different extension
+            candidates = sorted(DOWNLOADS_DIR.glob(f"{stem_path.name}.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not candidates:
+                raise RuntimeError("Download finished, but output file could not be located.")
+            final_file = candidates[0]
+
+        size_bytes = final_file.stat().st_size
+        _update_job(
+            job_id,
+            status="completed",
+            progress=100.0,
+            stage="Ready!",
+            filename=final_file.name,
+            file_size=size_bytes,
+            download_url=f"/api/download/{job_id}",
+        )
+    except Exception as exc:
+        _update_job(
+            job_id,
+            status="error",
+            stage="Failed",
+            error=str(exc),
+        )
+
+
+def start_download_job(payload: dict[str, Any]) -> str:
+    """Validate download parameters, register job, and start background worker."""
+    url = (payload.get("url") or "").strip()
+    if not detect_platform(url):
+        raise ValueError("Please provide a valid YouTube or Instagram URL.")
+
+    mode = payload.get("mode", "video")
+    if mode not in {"video", "audio"}:
+        raise ValueError("Mode must be 'video' or 'audio'.")
+
+    quality = str(payload.get("quality", "1080"))
+    if quality not in SUPPORTED_QUALITIES:
+        quality = "1080"
+
+    audio_format = str(payload.get("audio_format", "mp3")).lower()
+    if audio_format not in SUPPORTED_AUDIO_FORMATS:
+        audio_format = "mp3"
+
+    cookies_browser = str(payload.get("cookies_browser", "")).lower().strip()
+    if cookies_browser not in ALLOWED_COOKIES_BROWSERS:
+        cookies_browser = ""
+
+    cookie_token = str(payload.get("cookie_token", "")).strip()
+    auto_clean = bool(payload.get("auto_clean", CLOUD_MODE))
+
+    clip_enabled = bool(payload.get("clip_enabled", False))
+    start_time = float(payload.get("start_time") or 0)
+    end_time = float(payload.get("end_time") or 0)
+
+    if clip_enabled:
+        if start_time < 0 or end_time <= start_time:
+            raise ValueError("Clip end time must be greater than start time.")
+        if end_time - start_time < 0.5:
+            raise ValueError("Clip duration must be at least 0.5 seconds.")
+
+    if CLOUD_MODE:
+        cleanup_stale_files()
+
+    job_id = uuid.uuid4().hex
+    params = {
+        "url": url,
+        "mode": mode,
+        "quality": quality,
+        "audio_format": audio_format,
+        "clip_enabled": clip_enabled,
+        "start_time": start_time,
+        "end_time": end_time,
+        "cookies_browser": cookies_browser,
+        "cookie_token": cookie_token,
+        "title": str(payload.get("title") or "media"),
+    }
+
+    with JOBS_LOCK:
+        JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 0.0,
+            "stage": "Queued...",
+            "filename": None,
+            "file_size": None,
+            "download_url": None,
+            "auto_clean": auto_clean,
+            "error": None,
+            "created_at": time.time(),
+        }
+
+    thread = threading.Thread(target=_run_download_worker, args=(job_id, params), daemon=True)
+    thread.start()
+    return job_id
+
+
+def list_downloaded_files() -> list[dict[str, Any]]:
+    """Return recent downloaded files sorted newest first."""
+    files = [p for p in DOWNLOADS_DIR.iterdir() if p.is_file() and not p.name.endswith(".part")]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return [
+        {
+            "filename": p.name,
+            "size": p.stat().st_size,
+            "modified": p.stat().st_mtime,
+            "ext": p.suffix.lstrip(".").lower(),
+        }
+        for p in files[:30]
+    ]
+
+
+def resolve_downloaded_file(filename: str) -> Path | None:
+    """Safely resolve a file inside DOWNLOADS_DIR without allowing path traversal."""
+    if not filename or Path(filename).name != filename:
+        return None
+    target = (DOWNLOADS_DIR / filename).resolve()
+    if target.parent != DOWNLOADS_DIR.resolve() or not target.is_file():
+        return None
+    return target

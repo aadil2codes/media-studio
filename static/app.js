@@ -1,0 +1,660 @@
+(() => {
+  const urlInput = document.getElementById("urlInput");
+  const pasteBtn = document.getElementById("pasteBtn");
+  const fetchBtn = document.getElementById("fetchBtn");
+  const cookiesSelect = document.getElementById("cookiesSelect");
+  const statusToast = document.getElementById("statusToast");
+  const workspace = document.getElementById("workspace");
+
+  const platformBadge = document.getElementById("platformBadge");
+  const durationBadge = document.getElementById("durationBadge");
+  const mediaTitle = document.getElementById("mediaTitle");
+  const mediaUploader = document.getElementById("mediaUploader");
+  const previewVideo = document.getElementById("previewVideo");
+  const previewFallback = document.getElementById("previewFallback");
+  const fallbackThumb = document.getElementById("fallbackThumb");
+
+  const clipToggle = document.getElementById("clipToggle");
+  const clipControls = document.getElementById("clipControls");
+  const clipLengthBadge = document.getElementById("clipLengthBadge");
+  const rangeStart = document.getElementById("rangeStart");
+  const rangeEnd = document.getElementById("rangeEnd");
+  const rangeTrackFill = document.getElementById("rangeTrackFill");
+  const startInput = document.getElementById("startInput");
+  const endInput = document.getElementById("endInput");
+  const setStartBtn = document.getElementById("setStartBtn");
+  const setEndBtn = document.getElementById("setEndBtn");
+  const previewClipBtn = document.getElementById("previewClipBtn");
+
+  const modeTabs = document.querySelectorAll(".mode-tab");
+  const videoOptions = document.getElementById("videoOptions");
+  const audioOptions = document.getElementById("audioOptions");
+  const qualitySelect = document.getElementById("qualitySelect");
+  const audioFormatSelect = document.getElementById("audioFormatSelect");
+
+  const summaryType = document.getElementById("summaryType");
+  const summaryRange = document.getElementById("summaryRange");
+  const downloadBtn = document.getElementById("downloadBtn");
+
+  const progressBox = document.getElementById("progressBox");
+  const progressStage = document.getElementById("progressStage");
+  const progressPct = document.getElementById("progressPct");
+  const progressBarFill = document.getElementById("progressBarFill");
+  const progressResult = document.getElementById("progressResult");
+  const manualDownloadLink = document.getElementById("manualDownloadLink");
+  const resultFileInfo = document.getElementById("resultFileInfo");
+  const progressError = document.getElementById("progressError");
+
+  const historyList = document.getElementById("historyList");
+  const downloadsPathLabel = document.getElementById("downloadsPathLabel");
+  const refreshHistoryBtn = document.getElementById("refreshHistoryBtn");
+  const openFolderBtn = document.getElementById("openFolderBtn");
+
+  const connectPhoneBtn = document.getElementById("connectPhoneBtn");
+  const cloudBadge = document.getElementById("cloudBadge");
+  const browserCookiesGroup = document.getElementById("browserCookiesGroup");
+  const autoCleanToggle = document.getElementById("autoCleanToggle");
+  const costLabel = document.getElementById("costLabel");
+
+  const cookiesTxtBtn = document.getElementById("cookiesTxtBtn");
+  const cookiesSavedPill = document.getElementById("cookiesSavedPill");
+  const cookiesModal = document.getElementById("cookiesModal");
+  const closeCookiesModalBtn = document.getElementById("closeCookiesModalBtn");
+  const cookiesFileInput = document.getElementById("cookiesFileInput");
+  const cookiesTextarea = document.getElementById("cookiesTextarea");
+  const saveCookiesBtn = document.getElementById("saveCookiesBtn");
+  const clearCookiesBtn = document.getElementById("clearCookiesBtn");
+
+  const phoneModal = document.getElementById("phoneModal");
+  const closePhoneModalBtn = document.getElementById("closePhoneModalBtn");
+  const qrImage = document.getElementById("qrImage");
+  const qrFallback = document.getElementById("qrFallback");
+  const mobileUrlInput = document.getElementById("mobileUrlInput");
+  const copyMobileUrlBtn = document.getElementById("copyMobileUrlBtn");
+
+  const state = {
+    media: null,
+    mode: "video",
+    duration: 60,
+    clipStart: 0,
+    clipEnd: 10,
+    clipPreviewTimer: null,
+    pollTimer: null,
+    cookieToken: localStorage.getItem("media_studio_cookie_token") || "",
+    cloudMode: false,
+  };
+
+  function showToast(msg) {
+    if (!msg) {
+      statusToast.classList.add("hidden");
+      statusToast.textContent = "";
+      return;
+    }
+    statusToast.textContent = msg;
+    statusToast.classList.remove("hidden");
+  }
+
+  function formatTime(secs) {
+    const s = Math.max(0, Number(secs) || 0);
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    const remStr = Math.abs(rem - Math.round(rem)) < 0.05
+      ? String(Math.round(rem)).padStart(2, "0")
+      : rem.toFixed(1).padStart(4, "0");
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, "0")}:${remStr}`;
+    }
+    return `${mins}:${remStr}`;
+  }
+
+  function parseTime(str) {
+    const cleaned = String(str || "").trim();
+    if (!cleaned) return NaN;
+    if (/^\d+(\.\d+)?$/.test(cleaned)) {
+      return parseFloat(cleaned);
+    }
+    const parts = cleaned.split(":").map(Number);
+    if (parts.some(Number.isNaN)) return NaN;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return NaN;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes && bytes !== 0) return "";
+    const units = ["B", "KB", "MB", "GB"];
+    let val = bytes;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function syncClipUI() {
+    const maxDur = Math.max(state.duration, 1);
+    const leftPct = (state.clipStart / maxDur) * 100;
+    const rightPct = (state.clipEnd / maxDur) * 100;
+    rangeTrackFill.style.left = `${leftPct}%`;
+    rangeTrackFill.style.width = `${Math.max(0, rightPct - leftPct)}%`;
+
+    rangeStart.value = state.clipStart;
+    rangeEnd.value = state.clipEnd;
+    startInput.value = formatTime(state.clipStart);
+    endInput.value = formatTime(state.clipEnd);
+
+    const clipLen = Math.max(0, state.clipEnd - state.clipStart);
+    clipLengthBadge.textContent = `${clipLen.toFixed(1)}s selected`;
+    updateSummary();
+  }
+
+  function updateSummary() {
+    if (state.mode === "video") {
+      const qLabel = qualitySelect.options[qualitySelect.selectedIndex]?.textContent || "Full HD (1080p)";
+      summaryType.textContent = `Video — ${qLabel}`;
+    } else {
+      const aFmt = audioFormatSelect.value.toUpperCase();
+      summaryType.textContent = `Voice / Audio (${aFmt})`;
+    }
+
+    if (clipToggle.checked) {
+      summaryRange.textContent = `Clip ${formatTime(state.clipStart)} → ${formatTime(state.clipEnd)}`;
+      downloadBtn.textContent = state.mode === "audio" ? "Extract & Download Voice Clip" : "Download Video Clip";
+    } else {
+      summaryRange.textContent = "Entire Media";
+      downloadBtn.textContent = state.mode === "audio" ? "Convert & Download Voice" : "Download Full Video";
+    }
+  }
+
+  pasteBtn.addEventListener("click", async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        urlInput.value = text.trim();
+        urlInput.focus();
+      }
+    } catch {
+      urlInput.focus();
+      showToast("Clipboard permission blocked — press Ctrl+V inside the link box.");
+    }
+  });
+
+  async function handleFetch() {
+    const url = urlInput.value.trim();
+    if (!url) {
+      showToast("Please paste a YouTube or Instagram link first.");
+      return;
+    }
+
+    showToast("");
+    fetchBtn.disabled = true;
+    fetchBtn.querySelector(".btn-label").textContent = "Fetching...";
+
+    try {
+      const res = await fetch("/api/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          cookies_browser: cookiesSelect.value,
+          cookie_token: state.cookieToken,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Could not fetch media info.");
+      }
+
+      state.media = data;
+      state.duration = data.duration > 0 ? data.duration : 60;
+      state.clipStart = 0;
+      state.clipEnd = Math.min(state.duration, 10);
+
+      platformBadge.textContent = data.platform === "instagram" ? "Instagram" : "YouTube";
+      platformBadge.className = `badge ${data.platform}`;
+      durationBadge.textContent = data.duration > 0 ? formatTime(data.duration) : "Unknown length";
+      mediaTitle.textContent = data.title;
+      mediaUploader.textContent = data.uploader ? `By ${data.uploader}` : "";
+
+      // Populate qualities, defaulting to 1080p Full HD if present
+      qualitySelect.innerHTML = "";
+      for (const q of data.qualities || []) {
+        const opt = document.createElement("option");
+        opt.value = q.value;
+        opt.textContent = q.label;
+        qualitySelect.appendChild(opt);
+      }
+      if ([...qualitySelect.options].some((o) => o.value === "1080")) {
+        qualitySelect.value = "1080";
+      }
+
+      // Preview video
+      if (data.preview_url) {
+        previewFallback.classList.add("hidden");
+        previewVideo.classList.remove("hidden");
+        previewVideo.poster = data.thumbnail || "";
+        previewVideo.src = data.preview_url;
+      } else {
+        previewVideo.removeAttribute("src");
+        previewVideo.classList.add("hidden");
+        fallbackThumb.src = data.thumbnail || "";
+        previewFallback.classList.remove("hidden");
+      }
+
+      rangeStart.max = state.duration;
+      rangeEnd.max = state.duration;
+      clipToggle.checked = false;
+      clipControls.classList.add("disabled");
+      clipLengthBadge.classList.add("hidden");
+      progressBox.classList.add("hidden");
+
+      syncClipUI();
+      workspace.classList.remove("hidden");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      fetchBtn.disabled = false;
+      fetchBtn.querySelector(".btn-label").textContent = "Fetch Media";
+    }
+  }
+
+  fetchBtn.addEventListener("click", handleFetch);
+  urlInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handleFetch();
+  });
+
+  // Clipper events
+  clipToggle.addEventListener("change", () => {
+    if (clipToggle.checked) {
+      clipControls.classList.remove("disabled");
+      clipLengthBadge.classList.remove("hidden");
+    } else {
+      clipControls.classList.add("disabled");
+      clipLengthBadge.classList.add("hidden");
+    }
+    updateSummary();
+  });
+
+  rangeStart.addEventListener("input", () => {
+    let val = parseFloat(rangeStart.value);
+    if (val >= state.clipEnd - 0.5) {
+      val = Math.max(0, state.clipEnd - 0.5);
+    }
+    state.clipStart = val;
+    if (previewVideo.src && !previewVideo.classList.contains("hidden")) {
+      previewVideo.currentTime = val;
+    }
+    syncClipUI();
+  });
+
+  rangeEnd.addEventListener("input", () => {
+    let val = parseFloat(rangeEnd.value);
+    if (val <= state.clipStart + 0.5) {
+      val = Math.min(state.duration, state.clipStart + 0.5);
+    }
+    state.clipEnd = val;
+    syncClipUI();
+  });
+
+  startInput.addEventListener("change", () => {
+    const parsed = parseTime(startInput.value);
+    if (!Number.isNaN(parsed) && parsed >= 0 && parsed < state.clipEnd - 0.4) {
+      state.clipStart = parsed;
+    }
+    syncClipUI();
+  });
+
+  endInput.addEventListener("change", () => {
+    const parsed = parseTime(endInput.value);
+    if (!Number.isNaN(parsed) && parsed > state.clipStart + 0.4 && parsed <= state.duration + 1) {
+      state.clipEnd = Math.min(state.duration, parsed);
+    }
+    syncClipUI();
+  });
+
+  setStartBtn.addEventListener("click", () => {
+    if (!previewVideo.src) return;
+    const t = previewVideo.currentTime || 0;
+    state.clipStart = Math.min(t, Math.max(0, state.clipEnd - 0.5));
+    syncClipUI();
+  });
+
+  setEndBtn.addEventListener("click", () => {
+    if (!previewVideo.src) return;
+    const t = previewVideo.currentTime || 0;
+    state.clipEnd = Math.max(t, Math.min(state.duration, state.clipStart + 0.5));
+    syncClipUI();
+  });
+
+  previewClipBtn.addEventListener("click", () => {
+    if (!previewVideo.src || previewVideo.classList.contains("hidden")) return;
+    if (state.clipPreviewTimer) {
+      clearInterval(state.clipPreviewTimer);
+    }
+    previewVideo.currentTime = state.clipStart;
+    previewVideo.play().catch(() => {});
+    state.clipPreviewTimer = setInterval(() => {
+      if (previewVideo.currentTime >= state.clipEnd || previewVideo.paused) {
+        previewVideo.pause();
+        clearInterval(state.clipPreviewTimer);
+        state.clipPreviewTimer = null;
+      }
+    }, 100);
+  });
+
+  // Mode tabs
+  modeTabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      modeTabs.forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      state.mode = tab.dataset.mode;
+      if (state.mode === "video") {
+        videoOptions.classList.remove("hidden");
+        audioOptions.classList.add("hidden");
+      } else {
+        videoOptions.classList.add("hidden");
+        audioOptions.classList.remove("hidden");
+      }
+      updateSummary();
+    });
+  });
+
+  qualitySelect.addEventListener("change", updateSummary);
+  audioFormatSelect.addEventListener("change", updateSummary);
+
+  // Download Job
+  downloadBtn.addEventListener("click", async () => {
+    if (!state.media) return;
+
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+
+    progressBox.classList.remove("hidden");
+    progressResult.classList.add("hidden");
+    progressError.classList.add("hidden");
+    progressStage.textContent = "Starting job...";
+    progressPct.textContent = "0%";
+    progressBarFill.style.width = "0%";
+    downloadBtn.disabled = true;
+
+    try {
+      const payload = {
+        url: state.media.webpage_url || urlInput.value.trim(),
+        title: state.media.title,
+        mode: state.mode,
+        quality: qualitySelect.value,
+        audio_format: audioFormatSelect.value,
+        clip_enabled: clipToggle.checked,
+        start_time: state.clipStart,
+        end_time: state.clipEnd,
+        cookies_browser: cookiesSelect.value,
+        cookie_token: state.cookieToken,
+        auto_clean: autoCleanToggle.checked,
+      };
+
+      const res = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to start download.");
+      }
+
+      const jobId = data.job_id;
+      state.pollTimer = setInterval(async () => {
+        try {
+          const jr = await fetch(`/api/jobs/${jobId}`);
+          const job = await jr.json();
+          progressStage.textContent = job.stage || job.status;
+          progressPct.textContent = `${Math.round(job.progress || 0)}%`;
+          progressBarFill.style.width = `${job.progress || 0}%`;
+
+          if (job.status === "completed") {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            downloadBtn.disabled = false;
+
+            manualDownloadLink.href = job.download_url;
+            manualDownloadLink.setAttribute("download", job.filename || "download");
+            resultFileInfo.textContent = `${job.filename} (${formatBytes(job.file_size)})`;
+            progressResult.classList.remove("hidden");
+
+            // Trigger browser download automatically
+            const a = document.createElement("a");
+            a.href = job.download_url;
+            a.download = job.filename || "download";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+
+            loadHistory();
+            if (autoCleanToggle.checked) {
+              setTimeout(loadHistory, 32000);
+            }
+          } else if (job.status === "error") {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            downloadBtn.disabled = false;
+            progressError.textContent = job.error || "Download failed.";
+            progressError.classList.remove("hidden");
+          }
+        } catch {
+          // Keep polling on transient glitch
+        }
+      }, 650);
+    } catch (err) {
+      downloadBtn.disabled = false;
+      progressError.textContent = err.message;
+      progressError.classList.remove("hidden");
+    }
+  });
+
+  async function loadHistory() {
+    try {
+      const res = await fetch("/api/history");
+      const data = await res.json();
+      downloadsPathLabel.textContent = data.folder ? `Saved locally in: ${data.folder}` : "";
+
+      const items = data.items || [];
+      if (!items.length) {
+        historyList.innerHTML = `<p class="empty-history">No downloads yet. Paste a YouTube or Instagram link above to get started!</p>`;
+        return;
+      }
+
+      historyList.innerHTML = "";
+      for (const item of items) {
+        const row = document.createElement("div");
+        row.className = "history-item";
+
+        const info = document.createElement("div");
+        info.className = "history-info";
+
+        const extPill = document.createElement("span");
+        extPill.className = "ext-pill";
+        extPill.textContent = item.ext || "file";
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "history-name";
+        nameSpan.textContent = `${item.filename} (${formatBytes(item.size)})`;
+
+        info.appendChild(extPill);
+        info.appendChild(nameSpan);
+
+        const actions = document.createElement("div");
+        actions.className = "history-actions";
+
+        const dlLink = document.createElement("a");
+        dlLink.className = "btn btn-ghost btn-sm";
+        dlLink.href = item.download_url;
+        dlLink.setAttribute("download", item.filename);
+        dlLink.textContent = "Download";
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn btn-danger btn-sm";
+        delBtn.type = "button";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async () => {
+          await fetch(`/api/history/${encodeURIComponent(item.filename)}`, { method: "DELETE" });
+          loadHistory();
+        });
+
+        actions.appendChild(dlLink);
+        actions.appendChild(delBtn);
+
+        row.appendChild(info);
+        row.appendChild(actions);
+        historyList.appendChild(row);
+      }
+    } catch {
+      // Ignore history load errors
+    }
+  }
+
+  refreshHistoryBtn.addEventListener("click", loadHistory);
+  openFolderBtn.addEventListener("click", () => {
+    fetch("/api/open-downloads", { method: "POST" });
+  });
+
+  async function initNetworkInfo() {
+    try {
+      const res = await fetch("/api/network-info");
+      const data = await res.json();
+      state.cloudMode = Boolean(data.cloud_mode);
+
+      if (state.cloudMode) {
+        cloudBadge.classList.remove("hidden");
+        connectPhoneBtn.classList.add("hidden");
+        openFolderBtn.classList.add("hidden");
+        browserCookiesGroup.classList.add("hidden");
+        autoCleanToggle.checked = true;
+        costLabel.textContent = "100% Free (Cloud)";
+      } else if (!data.is_local_client) {
+        // Hide PC-only Explorer button when browsing from a mobile phone
+        openFolderBtn.classList.add("hidden");
+      }
+
+      if (data.mobile_url && !state.cloudMode) {
+        mobileUrlInput.value = data.mobile_url;
+        qrImage.onload = () => {
+          qrFallback.classList.add("hidden");
+          qrImage.classList.remove("hidden");
+        };
+        qrImage.onerror = () => {
+          qrFallback.textContent = `Open ${data.mobile_url} in your phone browser`;
+        };
+        qrImage.src = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(data.mobile_url)}`;
+      }
+    } catch {
+      // Ignore network info failure
+    }
+  }
+
+  async function initCookiesState() {
+    if (!state.cookieToken) return;
+    try {
+      const res = await fetch(`/api/cookies/${encodeURIComponent(state.cookieToken)}`);
+      const data = await res.json();
+      if (data.saved) {
+        cookiesSavedPill.classList.remove("hidden");
+      } else {
+        state.cookieToken = "";
+        localStorage.removeItem("media_studio_cookie_token");
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  cookiesTxtBtn.addEventListener("click", () => {
+    cookiesModal.classList.remove("hidden");
+  });
+
+  closeCookiesModalBtn.addEventListener("click", () => {
+    cookiesModal.classList.add("hidden");
+  });
+
+  cookiesModal.addEventListener("click", (e) => {
+    if (e.target === cookiesModal) {
+      cookiesModal.classList.add("hidden");
+    }
+  });
+
+  cookiesFileInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    cookiesTextarea.value = text;
+  });
+
+  saveCookiesBtn.addEventListener("click", async () => {
+    const content = cookiesTextarea.value.trim();
+    if (!content) {
+      showToast("Please upload or paste your cookies.txt content first.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/cookies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, cookie_token: state.cookieToken }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not save cookies.");
+      state.cookieToken = data.cookie_token;
+      localStorage.setItem("media_studio_cookie_token", state.cookieToken);
+      cookiesSavedPill.classList.remove("hidden");
+      cookiesModal.classList.add("hidden");
+      showToast("");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  clearCookiesBtn.addEventListener("click", async () => {
+    if (state.cookieToken) {
+      await fetch(`/api/cookies/${encodeURIComponent(state.cookieToken)}`, { method: "DELETE" });
+    }
+    state.cookieToken = "";
+    localStorage.removeItem("media_studio_cookie_token");
+    cookiesTextarea.value = "";
+    cookiesFileInput.value = "";
+    cookiesSavedPill.classList.add("hidden");
+    cookiesModal.classList.add("hidden");
+  });
+
+  connectPhoneBtn.addEventListener("click", () => {
+    phoneModal.classList.remove("hidden");
+  });
+
+  closePhoneModalBtn.addEventListener("click", () => {
+    phoneModal.classList.add("hidden");
+  });
+
+  phoneModal.addEventListener("click", (e) => {
+    if (e.target === phoneModal) {
+      phoneModal.classList.add("hidden");
+    }
+  });
+
+  copyMobileUrlBtn.addEventListener("click", async () => {
+    const val = mobileUrlInput.value;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      copyMobileUrlBtn.textContent = "Copied!";
+      setTimeout(() => { copyMobileUrlBtn.textContent = "Copy Link"; }, 1800);
+    } catch {
+      mobileUrlInput.select();
+    }
+  });
+
+  initNetworkInfo();
+  initCookiesState();
+  loadHistory();
+})();
